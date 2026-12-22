@@ -1,0 +1,2007 @@
+/*
+ * z80-core - the interpreter in Thumb-2 assembly (Cortex-M33, RP2350)
+ *
+ * Copyright (c) 2026 Mikhail Matveev <xtreme@rh1.tech>
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * All opcodes, documented or not; behaves exactly as z80_run.c.
+ *
+ *   r4   T-states left
+ *   r5   PC in the low half; the high half is junk
+ *   r6   z80_t *
+ *   r7   AF in the low half, the count of R in the high half
+ *   r8   BC
+ *   r9   never touched: some hosts keep their globals' base there
+ *   r10  DE
+ *   r11  HL
+ *
+ * SP, IX, IY, WZ and the alternate set stay in z80_t. BC, DE and HL always
+ * have a clear high half. r0-r3, r12 and lr are scratch, and lost in every
+ * bus access. All branches are PC-relative; there are no absolute addresses
+ * but that of Z80_PAGE_TABLE.
+ */
+#include "z80_layout.h"
+
+#ifdef Z80_LOCKSTEP          /* tests/test_diff.c links both cores */
+#define Z80_RUN_NAME z80_core_run_asm
+#else
+#define Z80_RUN_NAME z80_core_run
+#endif
+#ifndef Z80_ASM_SECTION
+#define Z80_ASM_SECTION .time_critical.z80_core
+#endif
+
+    .syntax unified
+    .cpu    cortex-m33
+    .thumb
+    .section Z80_ASM_SECTION, "ax", %progbits
+
+/* the frame below the saved registers */
+    .equ    S_XY,   0       /* &z->IX or &z->IY of the current DD/FD opcode */
+    .equ    S_OP,   4
+    .equ    S_VAL,  8
+    .equ    S_Q,    12      /* r7 when an instruction last wrote F */
+    .equ    S_SIZE, 20      /* + 9 registers: a multiple of 8 */
+
+/* ---- Macros -------------------------------------------------------------- */
+
+/* end of a handler */
+    .macro  NEXT    cycles
+    subs    r4, r4, #\cycles
+    b       .Lnext
+    .endm
+
+/* r0 = the byte at PC, PC++ */
+    .macro  IMM8
+    uxth    r0, r5
+#ifdef Z80_PAGE_TABLE
+    movw    r1, #:lower16:Z80_PAGE_TABLE
+    movt    r1, #:upper16:Z80_PAGE_TABLE
+    lsrs    r2, r0, #Z80_PAGE_SHIFT
+    ldr     r1, [r1, r2, lsl #2]
+    ubfx    r0, r0, #0, #Z80_PAGE_SHIFT
+    adds    r5, r5, #1
+    ldrb    r0, [r1, r0]
+#else
+    adds    r5, r5, #1
+    bl      Z80_READ
+#endif
+    .endm
+
+/* the same as an opcode fetch */
+    .macro  M1
+    IMM8
+    add     r7, r7, #0x10000
+#if Z80_M1_WAIT
+    sub     r4, r4, #Z80_M1_WAIT
+#endif
+    .endm
+
+    .macro  GET8    rd, r
+    .ifc    \r, b
+    ubfx    \rd, r8, #8, #8
+    .endif
+    .ifc    \r, c
+    uxtb    \rd, r8
+    .endif
+    .ifc    \r, d
+    ubfx    \rd, r10, #8, #8
+    .endif
+    .ifc    \r, e
+    uxtb    \rd, r10
+    .endif
+    .ifc    \r, h
+    ubfx    \rd, r11, #8, #8
+    .endif
+    .ifc    \r, l
+    uxtb    \rd, r11
+    .endif
+    .ifc    \r, a
+    ubfx    \rd, r7, #8, #8
+    .endif
+    .endm
+
+    .macro  SET8    r, rs
+    .ifc    \r, b
+    bfi     r8, \rs, #8, #8
+    .endif
+    .ifc    \r, c
+    bfi     r8, \rs, #0, #8
+    .endif
+    .ifc    \r, d
+    bfi     r10, \rs, #8, #8
+    .endif
+    .ifc    \r, e
+    bfi     r10, \rs, #0, #8
+    .endif
+    .ifc    \r, h
+    bfi     r11, \rs, #8, #8
+    .endif
+    .ifc    \r, l
+    bfi     r11, \rs, #0, #8
+    .endif
+    .ifc    \r, a
+    bfi     r7, \rs, #8, #8
+    .endif
+    .endm
+
+/*
+ * Q: SCF and CCF depend on whether the instruction before has written F.
+ * Each one that does leaves r7 in S_Q; as the count of R in it goes up with
+ * every opcode, a count one behind means "the instruction before", without a
+ * prefix since: as in the CPU, a DD or FD makes SCF forget it. The count
+ * has 16 bits: only a multiple of 65536 opcodes without flags would fool it.
+ */
+    .macro  MARKQ   frame=0
+    str     r7, [sp, #(S_Q + \frame)]
+    .endm
+/* the instruction before has not written F, whatever the count */
+    .macro  CLEARQ  tmp
+    eor     \tmp, r7, #0x80000000
+    str     \tmp, [sp, #S_Q]
+    .endm
+
+    .macro  SETF    rs, frame=0
+    bfi     r7, \rs, #0, #8
+    MARKQ   \frame
+    .endm
+
+/* AF from \rs, the count of R stays */
+    .macro  SETAF   rs
+    pkhbt   r7, \rs, r7
+    MARKQ
+    .endm
+
+/* rd = S Z Y X P of the byte rs */
+    .macro  SZP     rd, rs
+    adr.w   \rd, .Lszp_table
+    ldrb    \rd, [\rd, \rs]
+    .endm
+
+/* r1 = +1 or -1 as bit 3 of the block opcode has it */
+    .macro  STEP
+    ldr     r1, [sp, #S_OP]
+    tst     r1, #8
+    ite     eq
+    moveq   r1, #1
+    movne   r1, #-1
+    .endm
+
+/* a table of 16-bit branch offsets, op \prefix\()00 to \prefix\()ff */
+    .macro  ROW     base, prefix, hi
+    .irpc   lo, 0123456789abcdef
+    .hword  (\prefix\()_\hi\lo - \base) / 2
+    .endr
+    .endm
+
+/* ---- Entry, exit, interrupts ------------------------------------------------ */
+
+    .global Z80_RUN_NAME
+    .type   Z80_RUN_NAME, %function
+    .thumb_func
+Z80_RUN_NAME:
+    cmp     r1, #0
+    bgt     1f
+    mov     r0, r1
+    bx      lr
+1:  push    {r4-r11, lr}
+    sub     sp, sp, #S_SIZE
+    mov     r6, r0
+    mov     r4, r1
+    bl      .Lload
+    ldrb    r0, [r6, #Z80_AT_STATE]
+    tst     r0, #(Z80_SHIELD | Z80_HALTED)
+    beq     .Lend
+    tst     r0, #Z80_SHIELD
+    beq     .Lhalted
+    bic     r0, r0, #Z80_SHIELD
+    strb    r0, [r6, #Z80_AT_STATE]
+    tst     r0, #Z80_HALTED
+    bne     .Lburn
+    b       .Lfetch
+
+.Lexit:
+    bl      .Lsave
+    mov     r0, r4
+    add     sp, sp, #S_SIZE
+    pop     {r4-r11, pc}
+
+/* z80_t -> registers and S_Q; uses r0. Not to be called with a frame. */
+.Lload:
+    ldrh    r7, [r6, #Z80_AT_AF]
+    ldrb    r0, [r6, #Z80_AT_R]
+    ldrh    r5, [r6, #Z80_AT_PC]
+    orr     r7, r7, r0, lsl #16
+    ldrh    r8, [r6, #Z80_AT_BC]
+    ldrh    r10, [r6, #Z80_AT_DE]
+    ldrh    r11, [r6, #Z80_AT_HL]
+    ldrb    r0, [r6, #Z80_AT_Q]
+    cmp     r0, #0
+    ite     ne
+    movne   r0, r7
+    eoreq   r0, r7, #0x80000000
+    str     r0, [sp, #S_Q]
+    bx      lr
+
+/* registers -> z80_t; uses r0-r2. Bit 7 of R does not count. */
+.Lsave:
+    ldrb    r1, [r6, #Z80_AT_R]
+    ubfx    r0, r7, #16, #7
+    strh    r7, [r6, #Z80_AT_AF]
+    bfi     r1, r0, #0, #7
+    strh    r5, [r6, #Z80_AT_PC]
+    strb    r1, [r6, #Z80_AT_R]
+    strh    r8, [r6, #Z80_AT_BC]
+    strh    r10, [r6, #Z80_AT_DE]
+    strh    r11, [r6, #Z80_AT_HL]
+    ldr     r0, [sp, #S_Q]
+    eors    r0, r7
+    lsrs    r0, r0, #16
+    ite     eq
+    moveq   r0, #1
+    movne   r0, #0
+    strb    r0, [r6, #Z80_AT_Q]
+    bx      lr
+
+/* irq (r0) is not Z80_IRQ_NONE */
+.Lrequest:
+    tst     r0, #Z80_IRQ_NMI
+    bne     .Laccept
+    ldrb    r1, [r6, #Z80_AT_STATE]
+    tst     r1, #Z80_IFF1
+    beq     .Lfetch
+.Laccept:
+    str     r0, [sp, #S_VAL]
+    bl      .Lsave
+    ldr     r1, [sp, #S_VAL]
+    mov     r0, r6
+    bl      z80_core_accept
+    cbz     r0, 2f
+    subs    r4, r4, r0
+    ldrb    r1, [r6, #Z80_AT_IRQ_ONCE]
+    ldr     r0, [sp, #S_VAL]
+    and     r0, r0, #Z80_IRQ_NMI
+    orrs    r1, r1, r0
+    beq     1f
+    movs    r0, #Z80_IRQ_NONE
+    strh    r0, [r6, #Z80_AT_IRQ]
+1:  bl      .Lload
+    b       .Lend
+2:  ldrb    r0, [r6, #Z80_AT_STATE]        /* not a request the CPU knows */
+    tst     r0, #Z80_HALTED
+    bne     .Lburn
+    b       .Lfetch
+
+/* in HALT, with T-states left */
+.Lhalted:
+    ldrh    r0, [r6, #Z80_AT_IRQ]
+    cbz     r0, .Lburn
+    tst     r0, #Z80_IRQ_NMI
+    bne     .Laccept
+    ldrb    r1, [r6, #Z80_AT_STATE]
+    tst     r1, #Z80_IFF1
+    bne     .Laccept
+.Lburn:                                 /* NOPs to the end */
+    movs    r1, #(4 + Z80_M1_WAIT)
+    adds    r0, r4, #(3 + Z80_M1_WAIT)
+    udiv    r0, r0, r1
+    add     r7, r7, r0, lsl #16
+    mls     r4, r0, r1, r4
+    CLEARQ  r0
+    b       .Lexit
+
+/* the next opcode comes before any interrupt */
+.Lnext_delayed:
+    cmp     r4, #0
+    bgt     .Lfetch
+    ldrb    r0, [r6, #Z80_AT_STATE]
+    orr     r0, r0, #Z80_SHIELD
+    strb    r0, [r6, #Z80_AT_STATE]
+    b       .Lexit
+
+/* ---- The loop ---------------------------------------------------------------- */
+
+    .balign 4
+.Lend:
+    cmp     r4, #0
+.Lnext:                                 /* flags: r4 against 0 */
+    ble     .Lexit
+    ldrh    r0, [r6, #Z80_AT_IRQ]
+    cmp     r0, #Z80_IRQ_NONE
+    bne     .Lrequest
+.Lfetch:
+    M1
+.Ldispatch:
+    tbh     [pc, r0, lsl #1]
+.Lops:
+    .irpc   hi, 0123456789abcdef
+    ROW     .Lops, op, \hi
+    .endr
+
+/* ---- Subroutines ----------------------------------------------------------------- */
+
+/* r0 = the word at PC, PC += 2 */
+.Limm16:
+    push    {r4, lr}
+    IMM8
+    mov     r4, r0
+    IMM8
+    orr     r0, r4, r0, lsl #8
+    pop     {r4, pc}
+
+/* r0 = the word at r0 */
+.Lread16:
+    push    {r4, r5, r6, lr}
+    mov     r4, r0
+    bl      Z80_READ
+    mov     r5, r0
+    adds    r0, r4, #1
+    uxth    r0, r0
+    bl      Z80_READ
+    orr     r0, r5, r0, lsl #8
+    pop     {r4, r5, r6, pc}
+
+/* the word r1 to r0, the low byte first */
+.Lwrite16:
+    push    {r4, r5, r6, lr}
+    mov     r4, r0
+    mov     r5, r1
+    uxtb    r1, r1
+    bl      Z80_WRITE
+    adds    r0, r4, #1
+    uxth    r0, r0
+    ubfx    r1, r5, #8, #8
+    bl      Z80_WRITE
+    pop     {r4, r5, r6, pc}
+
+/* push r0 */
+.Lpush:
+    push    {r4, r5, r6, lr}
+    mov     r4, r0
+    ldrh    r5, [r6, #Z80_AT_SP]
+    subs    r5, r5, #1
+    uxth    r0, r5
+    ubfx    r1, r4, #8, #8
+    bl      Z80_WRITE
+    subs    r5, r5, #1
+    strh    r5, [r6, #Z80_AT_SP]
+    uxth    r0, r5
+    uxtb    r1, r4
+    bl      Z80_WRITE
+    pop     {r4, r5, r6, pc}
+
+/* pop r0 */
+.Lpop:
+    push    {r4, r5, r6, lr}
+    ldrh    r5, [r6, #Z80_AT_SP]
+    mov     r0, r5
+    bl      Z80_READ
+    mov     r4, r0
+    adds    r0, r5, #1
+    uxth    r0, r0
+    bl      Z80_READ
+    adds    r5, r5, #2
+    strh    r5, [r6, #Z80_AT_SP]
+    orr     r0, r4, r0, lsl #8
+    pop     {r4, r5, r6, pc}
+
+/* r0 = WZ = IX+d or IY+d */
+.Lea:
+    push    {r4, lr}
+    IMM8
+    ldr     r1, [sp, #(8 + S_XY)]
+    ldrh    r1, [r1]
+    sxtab   r0, r1, r0
+    uxth    r0, r0
+    strh    r0, [r6, #Z80_AT_WZ]
+    pop     {r4, pc}
+
+/* r0 += r1 with the flags of ADD HL,rr */
+.Ladd16:
+    adds    r2, r0, #1
+    strh    r2, [r6, #Z80_AT_WZ]
+    adds    r2, r0, r1
+    eors    r1, r0
+    eors    r1, r2
+    and     r3, r7, #(Z80_SF | Z80_ZF | Z80_PF)
+    lsrs    r0, r2, #8
+    and     r0, r0, #(Z80_YF | Z80_XF)
+    orrs    r3, r0
+    ubfx    r1, r1, #12, #1
+    orr     r3, r3, r1, lsl #4
+    orr     r3, r3, r2, lsr #16
+    SETF    r3
+    uxth    r0, r2
+    bx      lr
+
+/* ---- ALU: A with r1 --------------------------------------------------------------- */
+/* The handlers have subtracted their T-states. */
+
+    .macro  ALU_FLAGS store         /* r0, r1: operands, r2: N, r3: result */
+    eor     r12, r0, r1             /* the carry into each bit */
+    eor     r12, r12, r3
+    and     lr, r12, #Z80_HF
+    orr     r2, r2, lr
+    add     r12, r12, #0x80         /* bit 8: carry into 7 ^ carry out */
+    and     r12, r12, #0x100
+    orr     r2, r2, r12, lsr #6
+    ubfx    lr, r3, #8, #1
+    orr     r2, r2, lr
+    .if     \store
+    and     lr, r3, #(Z80_SF | Z80_YF | Z80_XF)
+    orr     r2, r2, lr
+    .else
+    and     lr, r3, #Z80_SF
+    orr     r2, r2, lr
+    and     lr, r1, #(Z80_YF | Z80_XF)
+    orr     r2, r2, lr
+    .endif
+    ands    r3, r3, #0xFF
+    it      eq
+    orreq   r2, r2, #Z80_ZF
+    .if     \store
+    orr     r2, r2, r3, lsl #8
+    SETAF   r2
+    .else
+    SETF    r2
+    .endif
+    b       .Lend
+    .endm
+
+.Ladc:
+    and     r2, r7, #Z80_CF
+    b       1f
+.Ladd:
+    movs    r2, #0
+1:  ubfx    r0, r7, #8, #8
+    adds    r3, r0, r1
+    adds    r3, r3, r2
+    movs    r2, #0
+.Lalu_flags:
+    ALU_FLAGS 1
+
+.Lsbc:
+    and     r2, r7, #Z80_CF
+    b       1f
+.Lsub:
+    movs    r2, #0
+1:  ubfx    r0, r7, #8, #8
+.Lsub_from_r0:
+    subs    r3, r0, r1
+    subs    r3, r3, r2
+    movs    r2, #Z80_NF
+    b       .Lalu_flags
+
+.Lcp:
+    ubfx    r0, r7, #8, #8
+    subs    r3, r0, r1
+    movs    r2, #Z80_NF
+    ALU_FLAGS 0
+
+.Land:
+    and     r0, r1, r7, lsr #8
+    movs    r2, #Z80_HF
+    b       .Llogic
+.Lxor:
+    ubfx    r0, r7, #8, #8
+    eors    r0, r1
+    movs    r2, #0
+    b       .Llogic
+.Lor:
+    ubfx    r0, r7, #8, #8
+    orrs    r0, r1
+    movs    r2, #0
+.Llogic:
+    SZP     r3, r0
+    orrs    r2, r3
+    orr     r2, r2, r0, lsl #8
+    SETAF   r2
+    b       .Lend
+
+/* flags of INC and DEC, r0: the result */
+.Linc_flags:
+    and     r1, r7, #Z80_CF
+    and     r2, r0, #(Z80_SF | Z80_YF | Z80_XF)
+    orrs    r2, r1
+    tst     r0, #15
+    it      eq
+    orreq   r2, r2, #Z80_HF
+    cmp     r0, #0
+    it      eq
+    orreq   r2, r2, #Z80_ZF
+    cmp     r0, #0x80
+    it      eq
+    orreq   r2, r2, #Z80_PF
+    SETF    r2
+    b       .Lend
+.Ldec_flags:
+    and     r1, r7, #Z80_CF
+    and     r2, r0, #(Z80_SF | Z80_YF | Z80_XF)
+    orrs    r2, r1
+    orr     r2, r2, #Z80_NF
+    and     r1, r0, #15
+    cmp     r1, #15
+    it      eq
+    orreq   r2, r2, #Z80_HF
+    cmp     r0, #0
+    it      eq
+    orreq   r2, r2, #Z80_ZF
+    cmp     r0, #0x7F
+    it      eq
+    orreq   r2, r2, #Z80_PF
+    SETF    r2
+    b       .Lend
+
+/* ---- x = 0 ------------------------------------------------------------------------ */
+
+op_00:
+    NEXT    4
+
+    .macro  LD_RR_NN n, reg
+op_\n:
+    bl      .Limm16
+    mov     \reg, r0
+    NEXT    10
+    .endm
+    LD_RR_NN 01, r8
+    LD_RR_NN 11, r10
+    LD_RR_NN 21, r11
+op_31:
+    bl      .Limm16
+    strh    r0, [r6, #Z80_AT_SP]
+    NEXT    10
+
+    .macro  INCDEC16 inc, dec, reg
+op_\inc:
+    add     \reg, \reg, #1
+    uxth    \reg, \reg
+    NEXT    6
+op_\dec:
+    sub     \reg, \reg, #1
+    uxth    \reg, \reg
+    NEXT    6
+    .endm
+    INCDEC16 03, 0b, r8
+    INCDEC16 13, 1b, r10
+    INCDEC16 23, 2b, r11
+op_33:
+    ldrh    r0, [r6, #Z80_AT_SP]
+    adds    r0, r0, #1
+    strh    r0, [r6, #Z80_AT_SP]
+    NEXT    6
+op_3b:
+    ldrh    r0, [r6, #Z80_AT_SP]
+    subs    r0, r0, #1
+    strh    r0, [r6, #Z80_AT_SP]
+    NEXT    6
+
+op_09:
+    mov     r1, r8
+    b       .Ladd_hl
+op_19:
+    mov     r1, r10
+    b       .Ladd_hl
+op_29:
+    mov     r1, r11
+    b       .Ladd_hl
+op_39:
+    ldrh    r1, [r6, #Z80_AT_SP]
+.Ladd_hl:
+    mov     r0, r11
+    bl      .Ladd16
+    mov     r11, r0
+    NEXT    11
+
+/* LD (BC),A and LD (DE),A: WZ is A:(address + 1) */
+op_02:
+    mov     r0, r8
+    b       1f
+op_12:
+    mov     r0, r10
+1:  subs    r4, r4, #7
+.Lstore_a:
+    ubfx    r1, r7, #8, #8
+    adds    r2, r0, #1
+    strb    r2, [r6, #Z80_AT_WZ]
+    strb    r1, [r6, #(Z80_AT_WZ + 1)]
+    bl      Z80_WRITE
+    b       .Lend
+op_32:
+    bl      .Limm16
+    subs    r4, r4, #13
+    b       .Lstore_a
+op_0a:
+    mov     r0, r8
+    b       1f
+op_1a:
+    mov     r0, r10
+1:  subs    r4, r4, #7
+.Lload_a:
+    adds    r1, r0, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    bl      Z80_READ
+    SET8    a, r0
+    b       .Lend
+op_3a:
+    bl      .Limm16
+    subs    r4, r4, #13
+    b       .Lload_a
+
+op_22:
+    bl      .Limm16
+    adds    r1, r0, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    mov     r1, r11
+    bl      .Lwrite16
+    NEXT    16
+op_2a:
+    bl      .Limm16
+    adds    r1, r0, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    bl      .Lread16
+    mov     r11, r0
+    NEXT    16
+
+    .macro  INCDECLD inc, dec, ld, r
+op_\inc:
+    GET8    r0, \r
+    adds    r0, r0, #1
+    uxtb    r0, r0
+    SET8    \r, r0
+    subs    r4, r4, #4
+    b       .Linc_flags
+op_\dec:
+    GET8    r0, \r
+    subs    r0, r0, #1
+    uxtb    r0, r0
+    SET8    \r, r0
+    subs    r4, r4, #4
+    b       .Ldec_flags
+op_\ld:
+    IMM8
+    SET8    \r, r0
+    NEXT    7
+    .endm
+    INCDECLD 04, 05, 06, b
+    INCDECLD 0c, 0d, 0e, c
+    INCDECLD 14, 15, 16, d
+    INCDECLD 1c, 1d, 1e, e
+    INCDECLD 24, 25, 26, h
+    INCDECLD 2c, 2d, 2e, l
+    INCDECLD 3c, 3d, 3e, a
+op_34:
+    mov     r0, r11
+    bl      Z80_READ
+    adds    r0, r0, #1
+    uxtb    r1, r0
+    str     r1, [sp, #S_VAL]
+    mov     r0, r11
+    bl      Z80_WRITE
+    ldr     r0, [sp, #S_VAL]
+    subs    r4, r4, #11
+    b       .Linc_flags
+op_35:
+    mov     r0, r11
+    bl      Z80_READ
+    subs    r0, r0, #1
+    uxtb    r1, r0
+    str     r1, [sp, #S_VAL]
+    mov     r0, r11
+    bl      Z80_WRITE
+    ldr     r0, [sp, #S_VAL]
+    subs    r4, r4, #11
+    b       .Ldec_flags
+op_36:
+    IMM8
+    mov     r1, r0
+    mov     r0, r11
+    bl      Z80_WRITE
+    NEXT    10
+
+op_08:
+    ldrh    r0, [r6, #Z80_AT_AF_ALT]
+    strh    r7, [r6, #Z80_AT_AF_ALT]
+    pkhbt   r7, r0, r7
+    NEXT    4
+
+/* the accumulator's rotates: r0 = result, r2 = carry */
+op_07:
+    ubfx    r0, r7, #8, #8
+    lsrs    r2, r0, #7
+    orr     r0, r2, r0, lsl #1
+    b       .Lrot_a
+op_0f:
+    ubfx    r0, r7, #8, #8
+    and     r2, r0, #1
+    lsrs    r0, r0, #1
+    orr     r0, r0, r2, lsl #7
+    b       .Lrot_a
+op_17:
+    ubfx    r0, r7, #8, #8
+    lsrs    r2, r0, #7
+    and     r1, r7, #Z80_CF
+    orr     r0, r1, r0, lsl #1
+    b       .Lrot_a
+op_1f:
+    ubfx    r0, r7, #8, #8
+    and     r2, r0, #1
+    and     r1, r7, #Z80_CF
+    lsrs    r0, r0, #1
+    orr     r0, r0, r1, lsl #7
+.Lrot_a:
+    and     r1, r7, #(Z80_SF | Z80_ZF | Z80_PF)
+    orrs    r2, r1
+    and     r1, r0, #(Z80_YF | Z80_XF)
+    orrs    r2, r1
+    SETF    r2
+    SET8    a, r0
+    NEXT    4
+
+op_27:                                      /* DAA */
+    ubfx    r0, r7, #8, #8
+    and     r2, r7, #Z80_CF
+    movs    r1, #0
+    and     r3, r0, #15
+    cmp     r3, #9
+    it      hi
+    movhi   r1, #6
+    tst     r7, #Z80_HF
+    it      ne
+    movne   r1, #6
+    cmp     r0, #0x99
+    it      hi
+    movhi   r2, #Z80_CF
+    cmp     r2, #0
+    it      ne
+    orrne   r1, r1, #0x60
+    tst     r7, #Z80_NF
+    ite     eq
+    addeq   r3, r0, r1
+    subne   r3, r0, r1
+    uxtb    r3, r3
+    eors    r0, r3
+    and     r0, r0, #Z80_HF
+    orrs    r2, r0
+    and     r0, r7, #Z80_NF
+    orrs    r2, r0
+    SZP     r1, r3
+    orrs    r2, r1
+    orr     r2, r2, r3, lsl #8
+    SETAF   r2
+    NEXT    4
+op_2f:                                      /* CPL */
+    eor     r7, r7, #0xFF00
+    ubfx    r0, r7, #8, #8
+    and     r0, r0, #(Z80_YF | Z80_XF)
+    bic     r7, r7, #(Z80_YF | Z80_XF)
+    orr     r0, r0, #(Z80_HF | Z80_NF)
+    orrs    r7, r0
+    MARKQ
+    NEXT    4
+/* X and Y of SCF and CCF: A's, together with F's own if F is an old one */
+    .macro  XY_BY_Q
+    ldr     r1, [sp, #S_Q]
+    lsrs    r1, r1, #16
+    adds    r1, r1, #1
+    uxth    r1, r1
+    cmp     r1, r7, lsr #16
+    it      eq
+    biceq   r7, r7, #(Z80_YF | Z80_XF)
+    ubfx    r0, r7, #8, #8
+    and     r0, r0, #(Z80_YF | Z80_XF)
+    .endm
+op_37:                                      /* SCF */
+    XY_BY_Q
+    bic     r7, r7, #(Z80_HF | Z80_NF)
+    orr     r0, r0, #Z80_CF
+    orrs    r7, r0
+    MARKQ
+    NEXT    4
+op_3f:                                      /* CCF: H is the old carry */
+    XY_BY_Q
+    and     r1, r7, #Z80_CF
+    bic     r7, r7, #(Z80_HF | Z80_NF)
+    orr     r0, r0, r1, lsl #4
+    orrs    r7, r0
+    eor     r7, r7, #Z80_CF
+    MARKQ
+    NEXT    4
+
+/* relative jumps; the offset is read even if the jump is not taken */
+op_10:
+    IMM8
+    sub     r8, r8, #0x100
+    uxth    r8, r8
+    cmp     r8, #0x100
+    blo     1f
+    sxtab   r5, r5, r0
+    strh    r5, [r6, #Z80_AT_WZ]
+    NEXT    13
+1:  NEXT    8
+op_18:
+    IMM8
+.Ljr_taken:
+    sxtab   r5, r5, r0
+    strh    r5, [r6, #Z80_AT_WZ]
+    NEXT    12
+.Ljr_not:
+    NEXT    7
+    .macro  JR_CC   n, flag, taken
+op_\n:
+    IMM8
+    tst     r7, #\flag
+    \taken  .Ljr_taken
+    b       .Ljr_not
+    .endm
+    JR_CC   20, Z80_ZF, beq
+    JR_CC   28, Z80_ZF, bne
+    JR_CC   30, Z80_CF, beq
+    JR_CC   38, Z80_CF, bne
+
+/* ---- x = 1: LD ---------------------------------------------------------------------- */
+
+    .macro  LD8     n, rd, rs
+op_\n:
+    .ifnc   \rd, \rs
+    GET8    r0, \rs
+    SET8    \rd, r0
+    .endif
+    NEXT    4
+    .endm
+    .macro  LD8_HL  n, rd
+op_\n:
+    mov     r0, r11
+    bl      Z80_READ
+    SET8    \rd, r0
+    NEXT    7
+    .endm
+    .macro  LD8_ROW rd, n0, n1, n2, n3, n4, n5, n6, n7
+    LD8     \n0, \rd, b
+    LD8     \n1, \rd, c
+    LD8     \n2, \rd, d
+    LD8     \n3, \rd, e
+    LD8     \n4, \rd, h
+    LD8     \n5, \rd, l
+    LD8_HL  \n6, \rd
+    LD8     \n7, \rd, a
+    .endm
+    LD8_ROW b, 40, 41, 42, 43, 44, 45, 46, 47
+    LD8_ROW c, 48, 49, 4a, 4b, 4c, 4d, 4e, 4f
+    LD8_ROW d, 50, 51, 52, 53, 54, 55, 56, 57
+    LD8_ROW e, 58, 59, 5a, 5b, 5c, 5d, 5e, 5f
+    LD8_ROW h, 60, 61, 62, 63, 64, 65, 66, 67
+    LD8_ROW l, 68, 69, 6a, 6b, 6c, 6d, 6e, 6f
+    LD8_ROW a, 78, 79, 7a, 7b, 7c, 7d, 7e, 7f
+
+    .macro  ST8     n, rs
+op_\n:
+    GET8    r1, \rs
+    b       .Lstore_hl
+    .endm
+    ST8     70, b
+    ST8     71, c
+    ST8     72, d
+    ST8     73, e
+    ST8     74, h
+    ST8     75, l
+    ST8     77, a
+.Lstore_hl:
+    mov     r0, r11
+    bl      Z80_WRITE
+    NEXT    7
+
+op_76:
+    ldrb    r0, [r6, #Z80_AT_STATE]
+    orr     r0, r0, #Z80_HALTED
+    strb    r0, [r6, #Z80_AT_STATE]
+    subs    r4, r4, #4
+    bgt     .Lhalted
+    b       .Lexit
+
+/* ---- x = 2: ALU ------------------------------------------------------------------------ */
+
+    .macro  ALU_R   n, r, target
+op_\n:
+    GET8    r1, \r
+    subs    r4, r4, #4
+    b       \target
+    .endm
+    .macro  ALU_ROW target, n0, n1, n2, n3, n4, n5, n6, n7, imm
+    ALU_R   \n0, b, \target
+    ALU_R   \n1, c, \target
+    ALU_R   \n2, d, \target
+    ALU_R   \n3, e, \target
+    ALU_R   \n4, h, \target
+    ALU_R   \n5, l, \target
+op_\n6:
+    mov     r0, r11
+    bl      Z80_READ
+    mov     r1, r0
+    subs    r4, r4, #7
+    b       \target
+    ALU_R   \n7, a, \target
+op_\imm:
+    IMM8
+    mov     r1, r0
+    subs    r4, r4, #7
+    b       \target
+    .endm
+    ALU_ROW .Ladd, 80, 81, 82, 83, 84, 85, 86, 87, c6
+    ALU_ROW .Ladc, 88, 89, 8a, 8b, 8c, 8d, 8e, 8f, ce
+    ALU_ROW .Lsub, 90, 91, 92, 93, 94, 95, 96, 97, d6
+    ALU_ROW .Lsbc, 98, 99, 9a, 9b, 9c, 9d, 9e, 9f, de
+    ALU_ROW .Land, a0, a1, a2, a3, a4, a5, a6, a7, e6
+    ALU_ROW .Lxor, a8, a9, aa, ab, ac, ad, ae, af, ee
+    ALU_ROW .Lor,  b0, b1, b2, b3, b4, b5, b6, b7, f6
+    ALU_ROW .Lcp,  b8, b9, ba, bb, bc, bd, be, bf, fe
+
+/* S Z Y X P of every byte; within 4 KB of its users */
+    .balign 4
+.Lszp_table:
+    .set    v, 0
+    .rept   256
+    .set    p, v ^ (v >> 4)
+    .set    p, p ^ (p >> 2)
+    .set    p, (p ^ (p >> 1)) & 1
+    .set    f, (v & (Z80_SF | Z80_YF | Z80_XF)) | ((1 - p) << 2)
+    .if     v == 0
+    .set    f, f | Z80_ZF
+    .endif
+    .byte   f
+    .set    v, v + 1
+    .endr
+
+/* ---- x = 3 -------------------------------------------------------------------------------- */
+
+.Lret_taken:
+    bl      .Lpop
+    mov     r5, r0
+    strh    r0, [r6, #Z80_AT_WZ]
+    NEXT    11
+.Lret_not:
+    NEXT    5
+.Ljp_taken:
+    mov     r5, r0
+.Lcc_not:
+    NEXT    10
+op_cd:
+    bl      .Limm16
+    strh    r0, [r6, #Z80_AT_WZ]
+.Lcall_taken:
+    mov     r0, r5
+    bl      .Lpush
+    ldrh    r5, [r6, #Z80_AT_WZ]
+    NEXT    17
+
+    .macro  CC      ret, jp, call, flag, taken
+op_\ret:
+    tst     r7, #\flag
+    \taken  .Lret_taken
+    b       .Lret_not
+op_\jp:
+    bl      .Limm16
+    strh    r0, [r6, #Z80_AT_WZ]
+    tst     r7, #\flag
+    \taken  .Ljp_taken
+    b       .Lcc_not
+op_\call:
+    bl      .Limm16
+    strh    r0, [r6, #Z80_AT_WZ]
+    tst     r7, #\flag
+    \taken  .Lcall_taken
+    b       .Lcc_not
+    .endm
+    CC      c0, c2, c4, Z80_ZF, beq
+    CC      c8, ca, cc, Z80_ZF, bne
+    CC      d0, d2, d4, Z80_CF, beq
+    CC      d8, da, dc, Z80_CF, bne
+    CC      e0, e2, e4, Z80_PF, beq
+    CC      e8, ea, ec, Z80_PF, bne
+    CC      f0, f2, f4, Z80_SF, beq
+    CC      f8, fa, fc, Z80_SF, bne
+
+op_c3:
+    bl      .Limm16
+    mov     r5, r0
+    strh    r0, [r6, #Z80_AT_WZ]
+    NEXT    10
+op_c9:
+    bl      .Lpop
+    mov     r5, r0
+    strh    r0, [r6, #Z80_AT_WZ]
+    NEXT    10
+op_e9:
+    mov     r5, r11
+    NEXT    4
+op_f9:
+    strh    r11, [r6, #Z80_AT_SP]
+    NEXT    6
+
+    .macro  RST     n, target
+op_\n:
+    movs    r0, #\target
+    b       .Lrst
+    .endm
+    RST     c7, 0x00
+    RST     cf, 0x08
+    RST     d7, 0x10
+    RST     df, 0x18
+    RST     e7, 0x20
+    RST     ef, 0x28
+    RST     f7, 0x30
+    RST     ff, 0x38
+.Lrst:
+    strh    r0, [r6, #Z80_AT_WZ]
+    mov     r0, r5
+    bl      .Lpush
+    ldrh    r5, [r6, #Z80_AT_WZ]
+    NEXT    11
+
+    .macro  PUSHPOP pop, push, reg
+op_\pop:
+    bl      .Lpop
+    mov     \reg, r0
+    NEXT    10
+op_\push:
+    mov     r0, \reg
+    bl      .Lpush
+    NEXT    11
+    .endm
+    PUSHPOP c1, c5, r8
+    PUSHPOP d1, d5, r10
+    PUSHPOP e1, e5, r11
+op_f1:
+    bl      .Lpop
+    pkhbt   r7, r0, r7
+    NEXT    10
+op_f5:
+    mov     r0, r7
+    bl      .Lpush
+    NEXT    11
+
+op_d9:                                      /* EXX */
+    ldrh    r0, [r6, #Z80_AT_BC_ALT]
+    ldrh    r1, [r6, #Z80_AT_DE_ALT]
+    ldrh    r2, [r6, #Z80_AT_HL_ALT]
+    strh    r8, [r6, #Z80_AT_BC_ALT]
+    strh    r10, [r6, #Z80_AT_DE_ALT]
+    strh    r11, [r6, #Z80_AT_HL_ALT]
+    mov     r8, r0
+    mov     r10, r1
+    mov     r11, r2
+    NEXT    4
+op_eb:                                      /* EX DE,HL */
+    mov     r0, r10
+    mov     r10, r11
+    mov     r11, r0
+    NEXT    4
+op_e3:                                      /* EX (SP),HL */
+    mov     r0, r11
+    bl      .Lex_sp
+    mov     r11, r0
+    NEXT    19
+
+/* the word on the stack to r0 and WZ, r0 to the stack */
+.Lex_sp:
+    push    {r4, r5, r6, lr}
+    mov     r4, r0
+    ldrh    r5, [r6, #Z80_AT_SP]
+    mov     r0, r5
+    bl      .Lread16
+    strh    r0, [r6, #Z80_AT_WZ]
+    adds    r0, r5, #1
+    uxth    r0, r0
+    ubfx    r1, r4, #8, #8
+    bl      Z80_WRITE
+    mov     r0, r5
+    uxtb    r1, r4
+    bl      Z80_WRITE
+    ldrh    r0, [r6, #Z80_AT_WZ]
+    pop     {r4, r5, r6, pc}
+
+op_d3:                                      /* OUT (n),A */
+    IMM8
+    ubfx    r1, r7, #8, #8
+    adds    r2, r0, #1
+    strb    r2, [r6, #Z80_AT_WZ]
+    strb    r1, [r6, #(Z80_AT_WZ + 1)]
+    orr     r0, r0, r1, lsl #8
+    bl      Z80_OUT
+    NEXT    11
+op_db:                                      /* IN A,(n) */
+    IMM8
+    ubfx    r1, r7, #8, #8
+    orr     r0, r0, r1, lsl #8
+    adds    r1, r0, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    bl      Z80_IN
+    SET8    a, r0
+    NEXT    11
+
+op_f3:
+    ldrb    r0, [r6, #Z80_AT_STATE]
+    bic     r0, r0, #(Z80_IFF1 | Z80_IFF2)
+    strb    r0, [r6, #Z80_AT_STATE]
+    NEXT    4
+op_fb:
+    ldrb    r0, [r6, #Z80_AT_STATE]
+    orr     r0, r0, #(Z80_IFF1 | Z80_IFF2)
+    strb    r0, [r6, #Z80_AT_STATE]
+    subs    r4, r4, #4
+    b       .Lnext_delayed
+
+/* ---- CB ------------------------------------------------------------------------------------- */
+
+op_cb:
+    M1
+    and     r1, r0, #7
+    mov     r3, r0
+    tbb     [pc, r1]
+.Lcb_regs:
+    .byte   (.Lcb_b - .Lcb_regs) / 2, (.Lcb_c - .Lcb_regs) / 2
+    .byte   (.Lcb_d - .Lcb_regs) / 2, (.Lcb_e - .Lcb_regs) / 2
+    .byte   (.Lcb_h - .Lcb_regs) / 2, (.Lcb_l - .Lcb_regs) / 2
+    .byte   (.Lcb_m - .Lcb_regs) / 2, (.Lcb_a - .Lcb_regs) / 2
+    .irpc   r, bcdehla
+.Lcb_\r:
+    GET8    r0, \r
+    bl      .Lcb_do
+    SET8    \r, r0
+    NEXT    8
+    .endr
+.Lcb_m:
+    str     r3, [sp, #S_OP]
+    mov     r0, r11
+    bl      Z80_READ
+    ldr     r3, [sp, #S_OP]
+    ubfx    r1, r3, #6, #2
+    cmp     r1, #1
+    beq     1f
+    bl      .Lcb_do
+    mov     r1, r0
+    mov     r0, r11
+    bl      Z80_WRITE
+    NEXT    15
+1:  ldrb    r12, [r6, #(Z80_AT_WZ + 1)]
+    bl      .Lbit
+    NEXT    12
+
+/* r0: the operand and the result, r3: the opcode; keeps r0 for BIT */
+.Lcb_do:
+    lsrs    r2, r3, #6
+    beq     .Lrotate
+    cmp     r2, #2
+    itt     lo
+    movlo   r12, r0
+    blo     .Lbit
+    ubfx    r1, r3, #3, #3
+    mov     r2, #1
+    lsl     r2, r2, r1
+    ite     eq
+    biceq   r0, r0, r2
+    orrne   r0, r0, r2
+    bx      lr
+
+/* BIT: r0 is tested, X and Y are from r12 */
+.Lbit:
+    ubfx    r1, r3, #3, #3
+    movs    r2, #1
+    lsls    r2, r1
+    ands    r2, r0
+    and     r1, r7, #Z80_CF
+    orr     r1, r1, #Z80_HF
+    and     r3, r2, #Z80_SF
+    orrs    r1, r3
+    and     r12, r12, #(Z80_YF | Z80_XF)
+    orr     r1, r1, r12
+    cmp     r2, #0
+    it      eq
+    orreq   r1, r1, #(Z80_ZF | Z80_PF)
+    SETF    r1
+    bx      lr
+
+.Lrotate:                                   /* r2 = the carry out */
+    lsrs    r3, r3, #3
+    lsrs    r2, r0, #7                      /* what the left ones shift out */
+    tbb     [pc, r3]
+.Lrots:
+    .byte   (.Lrlc - .Lrots) / 2, (.Lrrc - .Lrots) / 2
+    .byte   (.Lrl - .Lrots) / 2,  (.Lrr - .Lrots) / 2
+    .byte   (.Lsla - .Lrots) / 2, (.Lsra - .Lrots) / 2
+    .byte   (.Lsll - .Lrots) / 2, (.Lsrl - .Lrots) / 2
+.Lrlc:
+    orr     r0, r2, r0, lsl #1
+    b       1f
+.Lrl:
+    and     r1, r7, #Z80_CF
+    orr     r0, r1, r0, lsl #1
+    b       1f
+.Lsla:
+    lsls    r0, r0, #1
+    b       1f
+.Lsll:
+    lsls    r0, r0, #1
+    orr     r0, r0, #1
+    b       1f
+.Lrrc:
+    and     r2, r0, #1
+    lsrs    r0, r0, #1
+    orr     r0, r0, r2, lsl #7
+    b       1f
+.Lrr:
+    and     r2, r0, #1
+    and     r1, r7, #Z80_CF
+    lsrs    r0, r0, #1
+    orr     r0, r0, r1, lsl #7
+    b       1f
+.Lsra:
+    and     r2, r0, #1
+    sxtb    r0, r0
+    asrs    r0, r0, #1
+    b       1f
+.Lsrl:
+    and     r2, r0, #1
+    lsrs    r0, r0, #1
+1:  uxtb    r0, r0
+    SZP     r1, r0
+    orrs    r2, r1
+    SETF    r2
+    bx      lr
+
+/* ---- ED --------------------------------------------------------------------------------------- */
+
+op_ed:
+    M1
+    subs    r1, r0, #0x40
+    cmp     r1, #0x40
+    bhs     .Led_high
+    tbh     [pc, r1, lsl #1]
+.Leds:
+    .irpc   hi, 4567
+    ROW     .Leds, ed, \hi
+    .endr
+.Led_high:
+    and     r1, r0, #0xE4
+    cmp     r1, #0xA0
+    beq     .Lblock
+#ifdef Z80_HOOK_OPCODE
+    cmp     r0, #Z80_HOOK_OPCODE
+    bne     .Led_nop
+    bl      .Lsave
+    mov     r0, r6
+    bl      Z80_HOOK
+    bl      .Lload
+#endif
+.Led_nop:
+    NEXT    8
+    .irp    n, 77, 7f
+    .set    ed_\n, .Led_nop
+    .endr
+
+/* IN r,(C) */
+.Lin_c:
+    push    {r4, lr}
+    add     r1, r8, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    mov     r0, r8
+    bl      Z80_IN
+    SZP     r1, r0
+    and     r2, r7, #Z80_CF
+    orrs    r1, r2
+    SETF    r1, 8                           /* 8: r4 and lr are on the stack */
+    pop     {r4, pc}
+    .macro  IN_OUT  in, out, r
+ed_\in:
+    bl      .Lin_c
+    SET8    \r, r0
+    NEXT    12
+ed_\out:
+    GET8    r1, \r
+    b       .Lout_c
+    .endm
+    IN_OUT  40, 41, b
+    IN_OUT  48, 49, c
+    IN_OUT  50, 51, d
+    IN_OUT  58, 59, e
+    IN_OUT  60, 61, h
+    IN_OUT  68, 69, l
+    IN_OUT  78, 79, a
+ed_70:                                      /* the flags only */
+    bl      .Lin_c
+    NEXT    12
+ed_71:                                      /* OUT (C),0 */
+    movs    r1, #0
+.Lout_c:
+    add     r2, r8, #1
+    strh    r2, [r6, #Z80_AT_WZ]
+    mov     r0, r8
+    bl      Z80_OUT
+    NEXT    12
+
+    .macro  ADC_SBC sbc, adc, reg
+ed_\sbc:
+    .ifc    \reg, sp
+    ldrh    r1, [r6, #Z80_AT_SP]
+    .else
+    mov     r1, \reg
+    .endif
+    b       .Lsbc16
+ed_\adc:
+    .ifc    \reg, sp
+    ldrh    r1, [r6, #Z80_AT_SP]
+    .else
+    mov     r1, \reg
+    .endif
+    b       .Ladc16
+    .endm
+    ADC_SBC 42, 4a, r8
+    ADC_SBC 52, 5a, r10
+    ADC_SBC 62, 6a, r11
+    ADC_SBC 72, 7a, sp
+.Lsbc16:
+    and     r3, r7, #Z80_CF
+    sub     r2, r11, r1
+    subs    r2, r2, r3
+    movs    r3, #Z80_NF
+    b       1f
+.Ladc16:
+    and     r3, r7, #Z80_CF
+    add     r2, r11, r1
+    adds    r2, r2, r3
+    movs    r3, #0
+1:  add     r0, r11, #1
+    strh    r0, [r6, #Z80_AT_WZ]
+    eor     r1, r1, r11                     /* the carry into each bit */
+    eors    r1, r2
+    ubfx    r0, r1, #12, #1
+    orr     r3, r3, r0, lsl #4
+    add     r1, r1, #0x8000                 /* as ALU_FLAGS, 8 bits up */
+    ubfx    r0, r1, #16, #1
+    orr     r3, r3, r0, lsl #2
+    ubfx    r0, r2, #16, #1
+    orrs    r3, r0
+    ubfx    r0, r2, #8, #8
+    and     r0, r0, #(Z80_SF | Z80_YF | Z80_XF)
+    orrs    r3, r0
+    uxth    r11, r2
+    cmp     r11, #0
+    it      eq
+    orreq   r3, r3, #Z80_ZF
+    SETF    r3
+    NEXT    15
+
+/* r0 = nn, WZ = nn + 1 */
+.Laddr16:
+    push    {r4, lr}
+    bl      .Limm16
+    adds    r1, r0, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    pop     {r4, pc}
+    .macro  LD16    store, load, reg
+ed_\store:
+    bl      .Laddr16
+    mov     r1, \reg
+    b       .Lstore16
+ed_\load:
+    bl      .Laddr16
+    bl      .Lread16
+    mov     \reg, r0
+    NEXT    20
+    .endm
+    LD16    43, 4b, r8
+    LD16    53, 5b, r10
+    LD16    63, 6b, r11
+ed_73:
+    bl      .Laddr16
+    ldrh    r1, [r6, #Z80_AT_SP]
+.Lstore16:
+    bl      .Lwrite16
+    NEXT    20
+ed_7b:
+    bl      .Laddr16
+    bl      .Lread16
+    strh    r0, [r6, #Z80_AT_SP]
+    NEXT    20
+
+    .irp    n, 44, 4c, 54, 5c, 64, 6c, 74, 7c
+    .set    ed_\n, .Lneg
+    .endr
+.Lneg:
+    ubfx    r1, r7, #8, #8
+    movs    r0, #0
+    movs    r2, #0
+    subs    r4, r4, #8
+    b       .Lsub_from_r0
+
+    .irp    n, 45, 4d, 55, 5d, 65, 6d, 75, 7d
+    .set    ed_\n, .Lretn
+    .endr
+.Lretn:
+    bl      .Lpop
+    mov     r5, r0
+    strh    r0, [r6, #Z80_AT_WZ]
+    ldrb    r0, [r6, #Z80_AT_STATE]            /* IFF1 = IFF2 */
+    ubfx    r1, r0, #1, #1                  /* Z80_IFF2 is bit 1 */
+    bfi     r0, r1, #0, #1
+    strb    r0, [r6, #Z80_AT_STATE]
+    NEXT    14
+
+    .macro  IM_N    mode, n0, n1, n2, n3
+    .irp    n, \n0, \n1, \n2, \n3
+    .ifnb   \n
+    .set    ed_\n, .Lim_\mode
+    .endif
+    .endr
+.Lim_\mode:
+    movs    r0, #\mode
+    strb    r0, [r6, #Z80_AT_IM]
+    NEXT    8
+    .endm
+    IM_N    0, 46, 4e, 66, 6e
+    IM_N    1, 56, 76
+    IM_N    2, 5e, 7e
+
+ed_47:                                      /* LD I,A */
+    ubfx    r0, r7, #8, #8
+    strb    r0, [r6, #Z80_AT_I]
+    NEXT    9
+ed_4f:                                      /* LD R,A */
+    ubfx    r0, r7, #8, #8
+    strb    r0, [r6, #Z80_AT_R]
+    pkhbt   r7, r7, r0, lsl #16
+    CLEARQ  r0
+    NEXT    9
+ed_57:                                      /* LD A,I */
+    ldrb    r0, [r6, #Z80_AT_I]
+    b       1f
+ed_5f:                                      /* LD A,R */
+    ldrb    r0, [r6, #Z80_AT_R]
+    ubfx    r1, r7, #16, #7
+    bfi     r0, r1, #0, #7
+1:  and     r2, r7, #Z80_CF
+    and     r1, r0, #(Z80_SF | Z80_YF | Z80_XF)
+    orrs    r2, r1
+    cmp     r0, #0
+    it      eq
+    orreq   r2, r2, #Z80_ZF
+    ldrb    r1, [r6, #Z80_AT_STATE]            /* P is IFF2 */
+    ubfx    r1, r1, #1, #1
+    orr     r2, r2, r1, lsl #2
+    orr     r2, r2, r0, lsl #8
+    SETAF   r2
+    NEXT    9
+
+ed_67:                                      /* RRD */
+    mov     r0, r11
+    bl      Z80_READ
+    ubfx    r1, r7, #8, #8
+    orr     r1, r0, r1, lsl #8              /* A:(HL) */
+    bfi     r7, r0, #8, #4
+    ubfx    r1, r1, #4, #8
+    b       1f
+ed_6f:                                      /* RLD */
+    mov     r0, r11
+    bl      Z80_READ
+    ubfx    r1, r7, #8, #4
+    orr     r1, r1, r0, lsl #4
+    lsrs    r0, r0, #4
+    bfi     r7, r0, #8, #4
+    uxtb    r1, r1
+1:  add     r0, r11, #1
+    strh    r0, [r6, #Z80_AT_WZ]
+    mov     r0, r11
+    bl      Z80_WRITE
+    ubfx    r0, r7, #8, #8
+    SZP     r1, r0
+    and     r2, r7, #Z80_CF
+    orrs    r1, r2
+    SETF    r1
+    NEXT    18
+
+/* ---- Block instructions --------------------------------------------------------------------------- */
+
+.Lblock:
+    str     r0, [sp, #S_OP]
+    ands    r1, r0, #3
+    beq     .Lblock_ld
+    cmp     r1, #2
+    blo     .Lblock_cp
+    beq     .Lblock_in
+
+/* OUTI OUTD OTIR OTDR: B counts before the output */
+    mov     r0, r11
+    bl      Z80_READ
+    str     r0, [sp, #S_VAL]
+    mov     r2, r0
+    STEP
+    sub     r8, r8, #0x100
+    uxth    r8, r8
+    add     r3, r8, r1
+    strh    r3, [r6, #Z80_AT_WZ]
+    add     r11, r11, r1
+    uxth    r11, r11
+    mov     r0, r8
+    mov     r1, r2
+    bl      Z80_OUT
+    uxtb    r2, r11
+    b       .Lblock_io_flags
+
+.Lblock_in:                                 /* INI IND INIR INDR */
+    mov     r0, r8
+    bl      Z80_IN
+    str     r0, [sp, #S_VAL]
+    mov     r2, r0
+    STEP
+    add     r3, r8, r1
+    strh    r3, [r6, #Z80_AT_WZ]
+    mov     r0, r11
+    add     r11, r11, r1
+    uxth    r11, r11
+    mov     r1, r2
+    bl      Z80_WRITE
+    sub     r8, r8, #0x100
+    uxth    r8, r8
+    ldrh    r2, [r6, #Z80_AT_WZ]             /* C + step */
+    uxtb    r2, r2
+
+.Lblock_io_flags:                           /* r2: C + step or L */
+    ldr     r0, [sp, #S_VAL]
+    adds    r2, r2, r0
+    lsrs    r3, r0, #6
+    and     r3, r3, #Z80_NF
+    cmp     r2, #0xFF
+    it      hi
+    orrhi   r3, r3, #(Z80_HF | Z80_CF)
+    lsr     r1, r8, #8                      /* B */
+    and     r12, r1, #(Z80_SF | Z80_YF | Z80_XF)
+    orr     r3, r3, r12
+    cmp     r1, #0
+    it      eq
+    orreq   r3, r3, #Z80_ZF
+    and     r2, r2, #7
+    eors    r2, r1
+    SZP     r12, r2
+    and     r12, r12, #Z80_PF
+    orr     r3, r3, r12
+    SETF    r3
+    ldr     r2, [sp, #S_OP]
+    tst     r2, #0x10
+    beq     .Lblock_done
+    cbz     r1, .Lblock_done
+    /* repeating: H and P are disturbed by the counting of B */
+    mov     r2, r1
+    lsls    r3, r3, #31                     /* C */
+    beq     3f
+    bic     r7, r7, #Z80_HF
+    tst     r0, #0x80
+    beq     1f
+    subs    r2, r1, #1
+    tst     r1, #15
+    b       2f
+1:  adds    r2, r1, #1
+    tst     r2, #15
+2:  it      eq
+    orreq   r7, r7, #Z80_HF
+3:  and     r2, r2, #7
+    SZP     r3, r2
+    and     r3, r3, #Z80_PF
+    eor     r3, r3, #Z80_PF
+    eors    r7, r3
+
+/* back to the opcode, whose address shows in WZ, X and Y */
+.Lrepeat:
+    subs    r5, r5, #2
+    adds    r1, r5, #1
+    strh    r1, [r6, #Z80_AT_WZ]
+    ubfx    r1, r5, #8, #8
+    and     r1, r1, #(Z80_YF | Z80_XF)
+    bic     r7, r7, #(Z80_YF | Z80_XF)
+    orrs    r7, r1
+    NEXT    21
+.Lblock_done:
+    NEXT    16
+
+.Lblock_ld:                                 /* LDI LDD LDIR LDDR */
+    mov     r0, r11
+    bl      Z80_READ
+    str     r0, [sp, #S_VAL]
+    mov     r1, r0
+    mov     r0, r10
+    bl      Z80_WRITE
+    STEP
+    add     r11, r11, r1
+    uxth    r11, r11
+    add     r10, r10, r1
+    uxth    r10, r10
+    sub     r8, r8, #1
+    uxth    r8, r8
+    ldr     r0, [sp, #S_VAL]                /* X, Y: bits 3, 1 of A + value */
+    add     r0, r0, r7, lsr #8
+    and     r3, r7, #(Z80_SF | Z80_ZF | Z80_CF)
+    and     r2, r0, #Z80_XF
+    orrs    r3, r2
+    ubfx    r2, r0, #1, #1
+    orr     r3, r3, r2, lsl #5
+    cmp     r8, #0
+    it      ne
+    orrne   r3, r3, #Z80_PF
+    SETF    r3
+    beq     .Lblock_done
+    ldr     r2, [sp, #S_OP]
+    tst     r2, #0x10
+    bne     .Lrepeat
+    b       .Lblock_done
+
+.Lblock_cp:                                 /* CPI CPD CPIR CPDR */
+    mov     r0, r11
+    bl      Z80_READ
+    ubfx    r2, r7, #8, #8
+    subs    r3, r2, r0
+    eors    r2, r0
+    eors    r2, r3
+    and     r2, r2, #Z80_HF
+    uxtb    r3, r3                          /* A - value */
+    STEP
+    add     r11, r11, r1
+    uxth    r11, r11
+    ldrh    r0, [r6, #Z80_AT_WZ]
+    add     r0, r0, r1
+    strh    r0, [r6, #Z80_AT_WZ]
+    sub     r8, r8, #1
+    uxth    r8, r8
+    sub     r0, r3, r2, lsr #4              /* X, Y: bits 3, 1 of this - H */
+    and     r1, r7, #Z80_CF
+    orrs    r2, r1
+    orr     r2, r2, #Z80_NF
+    and     r1, r3, #Z80_SF
+    orrs    r2, r1
+    and     r1, r0, #Z80_XF
+    orrs    r2, r1
+    ubfx    r1, r0, #1, #1
+    orr     r2, r2, r1, lsl #5
+    cmp     r3, #0
+    it      eq
+    orreq   r2, r2, #Z80_ZF
+    cmp     r8, #0
+    it      ne
+    orrne   r2, r2, #Z80_PF
+    SETF    r2
+    beq     .Lblock_done
+    cmp     r3, #0
+    beq     .Lblock_done
+    ldr     r2, [sp, #S_OP]
+    tst     r2, #0x10
+    bne     .Lrepeat
+    b       .Lblock_done
+
+/* ---- DD and FD -------------------------------------------------------------------------------------- */
+
+op_dd:
+    add     r0, r6, #Z80_AT_IX
+    b       1f
+op_fd:
+    add     r0, r6, #Z80_AT_IY
+1:  str     r0, [sp, #S_XY]
+    M1
+    subs    r4, r4, #4
+/* the opcodes that use HL, H, L or (HL); the others are those without prefix */
+    .irp    n, 09, 19, 29, 39, 21, 22, 23, 2a, 2b, 24, 25, 26, 2c, 2d, 2e, 34, 35, 36
+    .set    XY_\n, 1
+    .endr
+    .irp    n, 44, 45, 46, 4c, 4d, 4e, 54, 55, 56, 5c, 5d, 5e, 7c, 7d, 7e
+    .set    XY_\n, 1
+    .endr
+    .irp    n, 60, 61, 62, 63, 65, 66, 67, 68, 69, 6a, 6b, 6c, 6e, 6f
+    .set    XY_\n, 1
+    .endr
+    .irp    n, 70, 71, 72, 73, 74, 75, 77
+    .set    XY_\n, 1
+    .endr
+    .irp    n, 84, 85, 86, 8c, 8d, 8e, 94, 95, 96, 9c, 9d, 9e
+    .set    XY_\n, 1
+    .endr
+    .irp    n, a4, a5, a6, ac, ad, ae, b4, b5, b6, bc, bd, be
+    .set    XY_\n, 1
+    .endr
+    .irp    n, cb, dd, e1, e3, e5, e9, f9, fd
+    .set    XY_\n, 1
+    .endr
+    tbh     [pc, r0, lsl #1]
+.Lxys:
+    .macro  XY_ROW  hi
+    .irpc   lo, 0123456789abcdef
+    .ifdef  XY_\hi\lo
+    .hword  (xy_\hi\lo - .Lxys) / 2
+    .else
+    .hword  (.Lxy_plain - .Lxys) / 2
+    .endif
+    .endr
+    .endm
+    .irpc   hi, 0123456789abcdef
+    XY_ROW  \hi
+    .endr
+.Lxy_plain:
+    b       .Ldispatch
+
+/* Only the last prefix counts, the others are NOPs that hold off interrupts.
+ * A chain may be endless: leave it when time is up, before this prefix. */
+xy_dd:
+    cmp     r4, #0
+    bgt     op_dd
+    b       1f
+xy_fd:
+    cmp     r4, #0
+    bgt     op_fd
+1:  subs    r5, r5, #1
+    sub     r7, r7, #0x10000
+#if Z80_M1_WAIT
+    add     r4, r4, #Z80_M1_WAIT
+#endif
+    b       .Lnext_delayed
+
+    .macro  LDXY    rd
+    ldr     \rd, [sp, #S_XY]
+    ldrh    \rd, [\rd]
+    .endm
+    .macro  STXY    rs, tmp
+    ldr     \tmp, [sp, #S_XY]
+    strh    \rs, [\tmp]
+    .endm
+
+xy_21:
+    bl      .Limm16
+    STXY    r0, r1
+    NEXT    10
+xy_23:
+    LDXY    r0
+    adds    r0, r0, #1
+    STXY    r0, r1
+    NEXT    6
+xy_2b:
+    LDXY    r0
+    subs    r0, r0, #1
+    STXY    r0, r1
+    NEXT    6
+xy_09:
+    mov     r1, r8
+    b       1f
+xy_19:
+    mov     r1, r10
+    b       1f
+xy_29:
+    LDXY    r1
+    b       1f
+xy_39:
+    ldrh    r1, [r6, #Z80_AT_SP]
+1:  LDXY    r0
+    bl      .Ladd16
+    STXY    r0, r1
+    NEXT    11
+xy_22:
+    bl      .Laddr16
+    LDXY    r1
+    bl      .Lwrite16
+    NEXT    16
+xy_2a:
+    bl      .Laddr16
+    bl      .Lread16
+    STXY    r0, r1
+    NEXT    16
+xy_e1:
+    bl      .Lpop
+    STXY    r0, r1
+    NEXT    10
+xy_e5:
+    LDXY    r0
+    bl      .Lpush
+    NEXT    11
+xy_e3:
+    LDXY    r0
+    bl      .Lex_sp
+    STXY    r0, r1
+    NEXT    19
+xy_e9:
+    LDXY    r5
+    NEXT    4
+xy_f9:
+    LDXY    r0
+    strh    r0, [r6, #Z80_AT_SP]
+    NEXT    6
+
+/* IXH is byte 1 of the pair, IXL byte 0 */
+    .macro  XY_INCDECLD inc, dec, ld, byte
+xy_\inc:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r0, [r1, #\byte]
+    adds    r0, r0, #1
+    strb    r0, [r1, #\byte]
+    uxtb    r0, r0
+    subs    r4, r4, #4
+    b       .Linc_flags
+xy_\dec:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r0, [r1, #\byte]
+    subs    r0, r0, #1
+    strb    r0, [r1, #\byte]
+    uxtb    r0, r0
+    subs    r4, r4, #4
+    b       .Ldec_flags
+xy_\ld:
+    IMM8
+    ldr     r1, [sp, #S_XY]
+    strb    r0, [r1, #\byte]
+    NEXT    7
+    .endm
+    XY_INCDECLD 24, 25, 26, 1
+    XY_INCDECLD 2c, 2d, 2e, 0
+
+    .macro  XY_LDFROM n, rd, byte
+xy_\n:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r0, [r1, #\byte]
+    SET8    \rd, r0
+    NEXT    4
+    .endm
+    XY_LDFROM 44, b, 1
+    XY_LDFROM 45, b, 0
+    XY_LDFROM 4c, c, 1
+    XY_LDFROM 4d, c, 0
+    XY_LDFROM 54, d, 1
+    XY_LDFROM 55, d, 0
+    XY_LDFROM 5c, e, 1
+    XY_LDFROM 5d, e, 0
+    XY_LDFROM 7c, a, 1
+    XY_LDFROM 7d, a, 0
+
+    .macro  XY_LDTO n, byte, rs
+xy_\n:
+    GET8    r0, \rs
+    ldr     r1, [sp, #S_XY]
+    strb    r0, [r1, #\byte]
+    NEXT    4
+    .endm
+    XY_LDTO 60, 1, b
+    XY_LDTO 61, 1, c
+    XY_LDTO 62, 1, d
+    XY_LDTO 63, 1, e
+    XY_LDTO 67, 1, a
+    XY_LDTO 68, 0, b
+    XY_LDTO 69, 0, c
+    XY_LDTO 6a, 0, d
+    XY_LDTO 6b, 0, e
+    XY_LDTO 6f, 0, a
+xy_65:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r0, [r1]
+    strb    r0, [r1, #1]
+    NEXT    4
+xy_6c:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r0, [r1, #1]
+    strb    r0, [r1]
+    NEXT    4
+
+/* with (IX+d), H and L are the real ones */
+    .macro  XY_LDMEM n, rd
+xy_\n:
+    bl      .Lea
+    bl      Z80_READ
+    SET8    \rd, r0
+    NEXT    15
+    .endm
+    XY_LDMEM 46, b
+    XY_LDMEM 4e, c
+    XY_LDMEM 56, d
+    XY_LDMEM 5e, e
+    XY_LDMEM 66, h
+    XY_LDMEM 6e, l
+    XY_LDMEM 7e, a
+    .macro  XY_STMEM n, rs
+xy_\n:
+    bl      .Lea
+    GET8    r1, \rs
+    b       .Lxy_store
+    .endm
+    XY_STMEM 70, b
+    XY_STMEM 71, c
+    XY_STMEM 72, d
+    XY_STMEM 73, e
+    XY_STMEM 74, h
+    XY_STMEM 75, l
+    XY_STMEM 77, a
+xy_36:
+    bl      .Lea
+    IMM8
+    mov     r1, r0
+    ldrh    r0, [r6, #Z80_AT_WZ]
+.Lxy_store:
+    bl      Z80_WRITE
+    NEXT    15
+xy_34:
+    bl      .Lea
+    bl      Z80_READ
+    adds    r0, r0, #1
+    uxtb    r1, r0
+    str     r1, [sp, #S_VAL]
+    ldrh    r0, [r6, #Z80_AT_WZ]
+    bl      Z80_WRITE
+    ldr     r0, [sp, #S_VAL]
+    subs    r4, r4, #19
+    b       .Linc_flags
+xy_35:
+    bl      .Lea
+    bl      Z80_READ
+    subs    r0, r0, #1
+    uxtb    r1, r0
+    str     r1, [sp, #S_VAL]
+    ldrh    r0, [r6, #Z80_AT_WZ]
+    bl      Z80_WRITE
+    ldr     r0, [sp, #S_VAL]
+    subs    r4, r4, #19
+    b       .Ldec_flags
+
+    .macro  XY_ALU  target, hi, lo, mem
+xy_\hi:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r1, [r1, #1]
+    subs    r4, r4, #4
+    b       \target
+xy_\lo:
+    ldr     r1, [sp, #S_XY]
+    ldrb    r1, [r1]
+    subs    r4, r4, #4
+    b       \target
+xy_\mem:
+    bl      .Lea
+    bl      Z80_READ
+    mov     r1, r0
+    subs    r4, r4, #15
+    b       \target
+    .endm
+    XY_ALU  .Ladd, 84, 85, 86
+    XY_ALU  .Ladc, 8c, 8d, 8e
+    XY_ALU  .Lsub, 94, 95, 96
+    XY_ALU  .Lsbc, 9c, 9d, 9e
+    XY_ALU  .Land, a4, a5, a6
+    XY_ALU  .Lxor, ac, ad, ae
+    XY_ALU  .Lor,  b4, b5, b6
+    XY_ALU  .Lcp,  bc, bd, be
+
+/* DD CB d op: neither d nor op is an M1 cycle; the result also goes to a
+ * register, unless its field is 6 */
+xy_cb:
+    bl      .Lea
+    IMM8
+    str     r0, [sp, #S_OP]
+    ldrh    r0, [r6, #Z80_AT_WZ]
+    bl      Z80_READ
+    ldr     r3, [sp, #S_OP]
+    ubfx    r1, r3, #6, #2
+    cmp     r1, #1
+    beq     1f
+    bl      .Lcb_do
+    str     r0, [sp, #S_VAL]
+    mov     r1, r0
+    ldrh    r0, [r6, #Z80_AT_WZ]
+    bl      Z80_WRITE
+    ldr     r3, [sp, #S_OP]
+    ldr     r0, [sp, #S_VAL]
+    and     r3, r3, #7
+    tbb     [pc, r3]
+.Lxycb:
+    .byte   (.Lxycb_b - .Lxycb) / 2, (.Lxycb_c - .Lxycb) / 2
+    .byte   (.Lxycb_d - .Lxycb) / 2, (.Lxycb_e - .Lxycb) / 2
+    .byte   (.Lxycb_h - .Lxycb) / 2, (.Lxycb_l - .Lxycb) / 2
+    .byte   (.Lxycb_m - .Lxycb) / 2, (.Lxycb_a - .Lxycb) / 2
+    .irpc   r, bcdehla
+.Lxycb_\r:
+    SET8    \r, r0
+    NEXT    19
+    .endr
+.Lxycb_m:
+    NEXT    19
+1:  ldrb    r12, [r6, #(Z80_AT_WZ + 1)]
+    bl      .Lbit
+    NEXT    16
+
+    .size   Z80_RUN_NAME, . - Z80_RUN_NAME
