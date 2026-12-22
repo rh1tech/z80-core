@@ -9,6 +9,9 @@
 #include "z80_core.h"
 
 static uint8_t mem[65536];
+#ifdef Z80_PAGE_TABLE
+uint8_t *Z80_PAGE_TABLE[65536 >> Z80_PAGE_SHIFT];
+#endif
 static z80_t z;
 static int failures, checks;
 
@@ -36,6 +39,9 @@ static int step(void) { return 1 - z80_core_run(&z, 1); }
 
 int main(void)
 {
+#ifdef Z80_PAGE_TABLE
+    for (unsigned i = 0; i < (65536u >> Z80_PAGE_SHIFT); i++) Z80_PAGE_TABLE[i] = mem + (i << Z80_PAGE_SHIFT);
+#endif
     /* the three modes: where to, how long, what is on the stack */
     PROGRAM("");
     z.state = Z80_IFF1 | Z80_IFF2; z.im = 1; z.irq = Z80_IRQ(0x55);

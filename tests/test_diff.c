@@ -7,6 +7,8 @@
  * test_diff SEED ROUNDS. After every slice the whole z80_t, the order and
  * the contents of all bus accesses and the T-states must be the same.
  * Interrupts are requested between slices and from inside the callbacks.
+ * With a page table, writes now and then map other memory into it, and with
+ * Z80_PAGE_HOLES some pages are not there.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,8 +23,10 @@ static uint8_t *m;
 static z80_t *cpu;
 static uint32_t trace, accesses, irq_at;
 static uint16_t irq_value;
+static uint32_t holes;
 #ifdef Z80_PAGE_TABLE
-uint8_t *Z80_PAGE_TABLE[65536 >> Z80_PAGE_SHIFT];
+#define PAGES (65536u >> Z80_PAGE_SHIFT)
+uint8_t *Z80_PAGE_TABLE[PAGES];
 #endif
 
 static uint32_t seed;
@@ -40,7 +44,18 @@ static void note(uint32_t v)
 }
 
 uint8_t z80_read(uint16_t a) { note(a | 0x10000u); return m[a]; }
-void z80_write(uint16_t a, uint8_t v) { note(a | ((uint32_t)v << 20)); m[a] = v; }
+void z80_write(uint16_t a, uint8_t v)
+{
+    note(a | ((uint32_t)v << 20));
+    m[a] = v;
+#ifdef Z80_PAGE_TABLE
+    if (!(trace & 0x1FF)) {
+        const uint32_t to = (trace >> 9) % PAGES, from = (trace >> 17) % PAGES;
+        Z80_PAGE_TABLE[to] = m + (from << Z80_PAGE_SHIFT);
+        if (Z80_PAGE_HOLES && (trace >> 30) == 0) Z80_PAGE_TABLE[to] = NULL;
+    }
+#endif
+}
 uint8_t z80_in(uint16_t p) { note(p | 0x20000u); return (uint8_t)(trace >> 7); }
 void z80_out(uint16_t p, uint8_t v) { note(p | 0x30000u | ((uint32_t)v << 20)); }
 #ifdef Z80_HOOK_OPCODE
@@ -57,7 +72,8 @@ static void select_memory(int n)
 {
     m = mem[n];
 #ifdef Z80_PAGE_TABLE
-    for (unsigned i = 0; i < (65536u >> Z80_PAGE_SHIFT); i++) Z80_PAGE_TABLE[i] = m + (i << Z80_PAGE_SHIFT);
+    for (unsigned i = 0; i < PAGES; i++)
+        Z80_PAGE_TABLE[i] = Z80_PAGE_HOLES && (holes >> (i & 31) & 1) ? NULL : m + (i << Z80_PAGE_SHIFT);
 #endif
 }
 
@@ -99,9 +115,23 @@ int main(int argc, char **argv)
             const int cycles = (int)(rnd() % ((slice & 3) ? 3000 : 30));
             const uint16_t request = kinds[rnd() % 5];
             const uint32_t at = rnd() % 400;
+            const uint32_t copy = rnd();
             uint32_t traces[2], counts[2];
             int left[2];
 
+            holes = rnd() & rnd();
+            if ((copy & 7) == 0) {          /* LDIR or LDDR, often over itself */
+                const uint16_t pc = (uint16_t)rnd(), length = (uint16_t)(rnd() % 100);
+                const uint16_t to = (uint16_t)(pc + rnd() % 64 - 32);
+                for (int i = 0; i < 2; i++) {
+                    mem[i][pc] = 0xED;
+                    mem[i][(uint16_t)(pc + 1)] = copy & 8 ? 0xB0 : 0xB8;
+                    if (copy & 16) mem[i][z[i].hl.w] = 0xED;
+                    z[i].pc.w = pc;
+                    if (copy & 32) z[i].de.w = to;
+                    if (copy & 64) z[i].bc.w = length;
+                }
+            }
             for (int i = 0; i < 2; i++) {
                 cpu = &z[i];
                 select_memory(i);

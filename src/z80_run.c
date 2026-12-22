@@ -10,6 +10,7 @@
  * unprefixed copy has no trace of the index registers.
  */
 #include "z80_core.h"
+#include "z80_bus.h"
 
 #ifdef Z80_LOCKSTEP          /* tests/test_diff.c links both cores */
 #define Z80_RUN_NAME z80_core_run_c
@@ -54,7 +55,15 @@ int z80_core_run_c(z80_t *z, int cycles);
 
 #ifdef Z80_PAGE_TABLE
 extern uint8_t *Z80_PAGE_TABLE[];
-#define FETCH(a) (Z80_PAGE_TABLE[(a) >> Z80_PAGE_SHIFT][(a) & ((1u << Z80_PAGE_SHIFT) - 1)])
+ALWAYS_INLINE uint8_t fetch(uint16_t a)
+{
+    const uint8_t *const page = Z80_PAGE_TABLE[a >> Z80_PAGE_SHIFT];
+#if Z80_PAGE_HOLES
+    if (!page) return Z80_READ(a);
+#endif
+    return page[a & ((1u << Z80_PAGE_SHIFT) - 1)];
+}
+#define FETCH(a) fetch(a)
 #else
 #define FETCH(a) Z80_READ(a)
 #endif
@@ -91,22 +100,22 @@ ALWAYS_INLINE uint8_t opcode(z80_t *z)
 
 static Z80_FAST uint16_t read16(uint16_t a)
 {
-    const uint8_t lo = Z80_READ(a);
-    return (uint16_t)(lo | (Z80_READ((uint16_t)(a + 1)) << 8));
+    const uint8_t lo = rd(a);
+    return (uint16_t)(lo | (rd((uint16_t)(a + 1)) << 8));
 }
 
 static Z80_FAST void write16(uint16_t a, uint16_t v)
 {
-    Z80_WRITE(a, (uint8_t)v);
-    Z80_WRITE((uint16_t)(a + 1), (uint8_t)(v >> 8));
+    wr(a, (uint8_t)v);
+    wr((uint16_t)(a + 1), (uint8_t)(v >> 8));
 }
 
 /* the high byte goes first, to the higher address */
 static Z80_FAST void push(z80_t *z, uint16_t v)
 {
     const uint16_t top = rSP;
-    Z80_WRITE((uint16_t)(top - 1), (uint8_t)(v >> 8));
-    Z80_WRITE((uint16_t)(top - 2), (uint8_t)v);
+    wr((uint16_t)(top - 1), (uint8_t)(v >> 8));
+    wr((uint16_t)(top - 2), (uint8_t)v);
     rSP = (uint16_t)(top - 2);
 }
 
@@ -287,10 +296,10 @@ static Z80_FAST int exec_cb(z80_t *z)
         return 8 + Z80_M1_WAIT;
     }
     if ((op >> 6) == 1) {
-        bit_test(z, (op >> 3) & 7, Z80_READ(rHL), z->wz.hi);
+        bit_test(z, (op >> 3) & 7, rd(rHL), z->wz.hi);
         return 12 + Z80_M1_WAIT;
     }
-    Z80_WRITE(rHL, cb_result(z, op, Z80_READ(rHL)));
+    wr(rHL, cb_result(z, op, rd(rHL)));
     return 15 + Z80_M1_WAIT;
 }
 
@@ -299,7 +308,7 @@ static Z80_FAST int exec_index_cb(z80_t *z, uint16_t index)
 {
     const uint16_t a = (uint16_t)(index + (int8_t)imm8(z));
     const uint8_t op = imm8(z);     /* not an M1 cycle: R stays */
-    const uint8_t v = Z80_READ(a);
+    const uint8_t v = rd(a);
     uint8_t r;
 
     rWZ = a;
@@ -308,7 +317,7 @@ static Z80_FAST int exec_index_cb(z80_t *z, uint16_t index)
         return 16;
     }
     r = cb_result(z, op, v);
-    Z80_WRITE(a, r);
+    wr(a, r);
     if ((op & 7) != 6) *reg8(z, op & 7) = r;
     return 19;
 }
@@ -359,8 +368,8 @@ static Z80_FAST int exec_block(z80_t *z, uint8_t op)
 
     switch (op & 3) {
     case 0:                                         /* LDI LDD LDIR LDDR */
-        v = Z80_READ(rHL);
-        Z80_WRITE(rDE, v);
+        v = rd(rHL);
+        wr(rDE, v);
         rHL = (uint16_t)(rHL + step);
         rDE = (uint16_t)(rDE + step);
         rBC--;
@@ -370,7 +379,7 @@ static Z80_FAST int exec_block(z80_t *z, uint8_t op)
         return 16;
     case 1: {                                       /* CPI CPD CPIR CPDR */
         uint8_t r, half;
-        v = Z80_READ(rHL);
+        v = rd(rHL);
         r = (uint8_t)(rA - v);
         half = (rA ^ v ^ r) & HF;
         rHL = (uint16_t)(rHL + step);
@@ -385,13 +394,13 @@ static Z80_FAST int exec_block(z80_t *z, uint8_t op)
     case 2:                                         /* INI IND INIR INDR */
         v = Z80_IN(rBC);
         rWZ = (uint16_t)(rBC + step);
-        Z80_WRITE(rHL, v);
+        wr(rHL, v);
         rB--;
         rHL = (uint16_t)(rHL + step);
         block_io_flags(z, v, (uint8_t)(rC + step));
         break;
     default:                                        /* OUTI OUTD OTIR OTDR */
-        v = Z80_READ(rHL);
+        v = rd(rHL);
         rB--;
         rWZ = (uint16_t)(rBC + step);
         Z80_OUT(rBC, v);
@@ -469,13 +478,13 @@ static Z80_FAST int exec_ed(z80_t *z)
         return 9 + Z80_M1_WAIT;
     case 4:                                         /* RRD */
     case 5:                                         /* RLD */
-        v = Z80_READ(rHL);
+        v = rd(rHL);
         rWZ = (uint16_t)(rHL + 1);
         if (y == 4) {
-            Z80_WRITE(rHL, (uint8_t)((rA << 4) | (v >> 4)));
+            wr(rHL, (uint8_t)((rA << 4) | (v >> 4)));
             rA = (uint8_t)((rA & 0xF0) | (v & 15));
         } else {
-            Z80_WRITE(rHL, (uint8_t)((v << 4) | (rA & 15)));
+            wr(rHL, (uint8_t)((v << 4) | (rA & 15)));
             rA = (uint8_t)((rA & 0xF0) | (v >> 4));
         }
         set_f(z, (rF & CF) | szp(rA));
@@ -532,22 +541,22 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
 
     case 0x02: case 0x12:                           /* LD (BC),A / LD (DE),A */
         a = (op == 0x02) ? rBC : rDE;
-        Z80_WRITE(a, rA);
+        wr(a, rA);
         rWZ = (uint16_t)((rA << 8) | ((a + 1) & 0xFF));
         return 7;
     case 0x0A: case 0x1A:
         a = (op == 0x0A) ? rBC : rDE;
-        rA = Z80_READ(a);
+        rA = rd(a);
         rWZ = (uint16_t)(a + 1);
         return 7;
     case 0x22: a = imm16(z); write16(a, xy->w); rWZ = (uint16_t)(a + 1); return 16;
     case 0x2A: a = imm16(z); xy->w = read16(a); rWZ = (uint16_t)(a + 1); return 16;
     case 0x32:
         a = imm16(z);
-        Z80_WRITE(a, rA);
+        wr(a, rA);
         rWZ = (uint16_t)((rA << 8) | ((a + 1) & 0xFF));
         return 13;
-    case 0x3A: a = imm16(z); rA = Z80_READ(a); rWZ = (uint16_t)(a + 1); return 13;
+    case 0x3A: a = imm16(z); rA = rd(a); rWZ = (uint16_t)(a + 1); return 13;
 
     case 0x03: rBC++; return 6;
     case 0x13: rDE++; return 6;
@@ -570,11 +579,11 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
     INC_DEC_LD(0x28, xy->lo)
     INC_DEC_LD(0x38, rA)
 #undef INC_DEC_LD
-    case 0x34: a = EA(); Z80_WRITE(a, inc8(z, Z80_READ(a))); return 11 + EA_CYCLES;
-    case 0x35: a = EA(); Z80_WRITE(a, dec8(z, Z80_READ(a))); return 11 + EA_CYCLES;
+    case 0x34: a = EA(); wr(a, inc8(z, rd(a))); return 11 + EA_CYCLES;
+    case 0x35: a = EA(); wr(a, dec8(z, rd(a))); return 11 + EA_CYCLES;
     case 0x36:                                      /* d is before n */
         a = EA();
-        Z80_WRITE(a, imm8(z));
+        wr(a, imm8(z));
         return indexed ? 15 : 10;
 
     case 0x07:                                      /* RLCA */
@@ -629,12 +638,12 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
 #undef LD_FROM
     /* with a memory operand H and L are the real ones, prefixed or not */
     case 0x46: case 0x4E: case 0x56: case 0x5E: case 0x66: case 0x6E: case 0x7E:
-        v = Z80_READ(EA());
+        v = rd(EA());
         *reg8(z, y) = v;
         return 7 + EA_CYCLES;
     case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x77:
         a = EA();
-        Z80_WRITE(a, *reg8(z, op & 7));
+        wr(a, *reg8(z, op & 7));
         return 7 + EA_CYCLES;
     case 0x76: z->state |= Z80_HALTED; return 4;
 
@@ -646,7 +655,7 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
     case (base) + 3: alu(z, n, z->de.lo); return 4; \
     case (base) + 4: alu(z, n, xy->hi); return 4; \
     case (base) + 5: alu(z, n, xy->lo); return 4; \
-    case (base) + 6: alu(z, n, Z80_READ(EA())); return 7 + EA_CYCLES; \
+    case (base) + 6: alu(z, n, rd(EA())); return 7 + EA_CYCLES; \
     case (base) + 7: alu(z, n, rA); return 4; \
     case (base) + 0x46: alu(z, n, imm8(z)); return 7;   /* ALU A,n */
     ALU(0x80, 0)
@@ -706,8 +715,8 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
     case 0xEB: swap(&z->de, &z->hl); return 4;   /* HL even if prefixed */
     case 0xE3:                                      /* EX (SP),HL */
         a = read16(rSP);
-        Z80_WRITE((uint16_t)(rSP + 1), xy->hi);
-        Z80_WRITE(rSP, xy->lo);
+        wr((uint16_t)(rSP + 1), xy->hi);
+        wr(rSP, xy->lo);
         xy->w = rWZ = a;
         return 19;
 

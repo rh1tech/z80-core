@@ -13,6 +13,9 @@
 #include "z80_core.h"
 
 static uint8_t mem[65536];
+#ifdef Z80_PAGE_TABLE
+uint8_t *Z80_PAGE_TABLE[65536 >> Z80_PAGE_SHIFT];
+#endif
 static char text[8192];
 static unsigned length;
 
@@ -57,6 +60,9 @@ int main(int argc, char **argv)
     mem[5] = 0xC3; mem[6] = 0x00; mem[7] = 0xF0;                /* BDOS and top of memory */
     mem[0xF000] = 0xED; mem[0xF001] = 0xFE; mem[0xF002] = 0xC9;
 
+#ifdef Z80_PAGE_TABLE
+    for (unsigned i = 0; i < (65536u >> Z80_PAGE_SHIFT); i++) Z80_PAGE_TABLE[i] = mem + (i << Z80_PAGE_SHIFT);
+#endif
     memset(&z, 0, sizeof z);
     z80_core_reset(&z);
     z.pc.w = 0x100;

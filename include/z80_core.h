@@ -28,7 +28,8 @@ typedef union {
  * The registers are up to date between calls of z80_core_run() and inside
  * z80_hook(). Inside the read/write/in/out callbacks they are not: the
  * assembly core has them in ARM registers. `irq` is always live, and a
- * callback may set or clear it.
+ * callback may set or clear it. With Z80_PAGE_TABLE, a change from anywhere
+ * else is seen after the next instruction that uses memory or a port.
  */
 typedef struct z80 {
     z80_pair pc, sp;

@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <string.h>
 #include "z80_core.h"
+#include "z80_bus.h"
 
 #ifndef Z80_FAST
 #define Z80_FAST
@@ -61,9 +62,9 @@ Z80_FAST int z80_core_accept(z80_t *z, uint16_t request)
         z->state = 0;
         if (z->im == 2) {
             uint16_t entry = (uint16_t)((z->i << 8) | bus);
-            target = Z80_READ(entry);
+            target = rd(entry);
             entry++;
-            target |= (uint16_t)(Z80_READ(entry) << 8);
+            target |= (uint16_t)(rd(entry) << 8);
             cycles = 19;
         } else {
             target = fixed_target(z, bus);
@@ -73,8 +74,8 @@ Z80_FAST int z80_core_accept(z80_t *z, uint16_t request)
         return 0;
     }
 
-    Z80_WRITE((uint16_t)(top - 1), z->pc.hi);
-    Z80_WRITE((uint16_t)(top - 2), z->pc.lo);
+    wr((uint16_t)(top - 1), z->pc.hi);
+    wr((uint16_t)(top - 2), z->pc.lo);
     z->sp.w = (uint16_t)(top - 2);
     z->pc.w = z->wz.w = target;
     z->r ^= (uint8_t)((z->r ^ (z->r + 1)) & 0x7F);  /* the acknowledge is an M1 */

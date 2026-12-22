@@ -4,7 +4,7 @@ Z80 CPU emulation for RP2350 emulators, in two implementations with one
 interface and the same behaviour:
 
 - `src/z80_run_m33.S`: Thumb-2 assembly for the Cortex-M33, every opcode,
-  under 9 KB of code and tables;
+  17 to 23 KB of code and tables, or 13 to 14 KB with `Z80_SMALL`;
 - `src/z80_run.c`: portable C (C11), for everything else and as the reference
   the assembly is tested against.
 
@@ -56,7 +56,9 @@ adding that to the next call keeps the time exact.
 - **Interrupts.** `cpu.irq` is the state of the INT line, with the byte the
   device puts on the bus; it stays until the host clears it, or set
   `cpu.irq_once` to have it cleared when accepted. `Z80_IRQ_NMI` is taken once.
-  It may be set from the callbacks.
+  It may be set from the callbacks. With `Z80_PAGE_TABLE`, a change from
+  elsewhere, such as an interrupt handler of the host, is seen after the next
+  instruction that uses memory or a port, or in the next `z80_core_run()`.
 - **Registers.** `cpu.af.w`, `cpu.af.hi`, `cpu.af.lo` and so on. They are valid
   between calls of `z80_core_run()`, not inside the bus callbacks: the
   assembly has them in ARM registers.
@@ -72,10 +74,24 @@ header named by `Z80_CONFIG_H`.
 |---|---|
 | `Z80_READ`, `Z80_WRITE`, `Z80_IN`, `Z80_OUT` | other names for the callbacks |
 | `Z80_PAGE_TABLE`, `Z80_PAGE_SHIFT` | an array of pointers to pages of `1 << Z80_PAGE_SHIFT` bytes; opcodes and their operands are read through it instead of `z80_read()`: faster if that has more to do than read an array |
+| `Z80_PAGE_HOLES` | 1: pointers in the table may be `NULL`, for pages to be read with `z80_read()` |
+| `Z80_READ_TABLE`, `Z80_WRITE_TABLE` | the same for data, also with pages of `Z80_PAGE_SHIFT`; `NULL` calls `z80_read()` or `z80_write()`. All three can be one array |
 | `Z80_M1_WAIT` | T-states added to every opcode fetch: 1 on the MSX, 0 by default |
+| `Z80_SMALL` | 1: the smaller assembly core, some 5 to 10% slower |
 | `Z80_HOOK_OPCODE` | `ED` followed by this byte calls `z80_hook(z80_t *)`, where the registers may be read and changed: for ROM routines replaced by the host's |
 | `Z80_ASM_SECTION` | the section of the assembly, `.time_critical.z80_core` by default: SRAM with the Pico SDK |
 | `Z80_FAST` | an attribute for the C functions, e.g. to put them in SRAM |
+
+For speed, give it the tables: a call of the host for each byte of plain RAM can
+cost more than the instruction. With them, pages that are not plain memory
+(registers, bank switches, ROM for writes) are `NULL`, and still get their calls.
+
+```c
+/* 8 KB of RAM, seen twice, and hardware above it */
+uint8_t *pages[8] = { ram, ram };
+/* -DZ80_PAGE_TABLE=pages -DZ80_READ_TABLE=pages -DZ80_WRITE_TABLE=pages
+   -DZ80_PAGE_SHIFT=13 -DZ80_PAGE_HOLES=1 */
+```
 
 ## Not emulated
 

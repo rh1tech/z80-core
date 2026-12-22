@@ -70,6 +70,11 @@
  * routines replaced by the host's. Any opcode that is a no-operation will do.
  */
 
+/* 1: a smaller assembly core, a little slower. */
+#ifndef Z80_SMALL
+#define Z80_SMALL 0
+#endif
+
 /* Names of the host's bus functions. */
 #ifndef Z80_READ
 #define Z80_READ  z80_read
@@ -94,6 +99,22 @@
  */
 #if defined(Z80_PAGE_TABLE) && !defined(Z80_PAGE_SHIFT)
 #error "Z80_PAGE_TABLE needs Z80_PAGE_SHIFT"
+#endif
+
+/* 1: pointers in the table may be NULL, and Z80_READ is called for those
+ * pages. For memory that is not all plain. Costs a little on each fetch. */
+#ifndef Z80_PAGE_HOLES
+#define Z80_PAGE_HOLES 0
+#endif
+
+/*
+ * Z80_READ_TABLE, Z80_WRITE_TABLE: the same for data, "uint8_t *table[]" of
+ * pages of Z80_PAGE_SHIFT; both can be one array, or that of the opcodes.
+ * NULL is always allowed: Z80_READ or Z80_WRITE is called for those pages,
+ * and only for those. For plain RAM and ROM this saves most of the calls.
+ */
+#if (defined(Z80_READ_TABLE) || defined(Z80_WRITE_TABLE)) && !defined(Z80_PAGE_SHIFT)
+#error "Z80_READ_TABLE and Z80_WRITE_TABLE need Z80_PAGE_SHIFT"
 #endif
 
 #endif /* Z80_LAYOUT_H */
