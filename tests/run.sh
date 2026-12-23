@@ -52,6 +52,15 @@ if command -v arm-none-eabi-gcc >/dev/null && command -v qemu-system-arm >/dev/n
         -DZ80_READ_TABLE=pages -DZ80_WRITE_TABLE=pages tests/test_diff.c src/z80_run.c
     m33 diff-small1.m33 $both -DZ80_SMALL=1 -DZ80_M1_WAIT=1 -DZ80_PAGE_TABLE=pages -DZ80_PAGE_SHIFT=13 \
         tests/test_diff.c src/z80_run.c
+    live="-DZ80_LIVE=1 -DZ80_ACCEPT=accept_here -DZ80_PAGE_TABLE=pages -DZ80_PAGE_HOLES=1"
+    m33 diff-align.m33 $both -DZ80_ALIGN4=1 -DZ80_PAGE_TABLE=pages -DZ80_PAGE_SHIFT=13 tests/test_diff.c src/z80_run.c
+    m33 diff-align2.m33 $both -DZ80_ALIGN4=2 tests/test_diff.c src/z80_run.c
+    m33 diff-live.m33 $both $hook $live -DZ80_PAGE_SHIFT=9 -DZ80_READ_TABLE=pages -DZ80_WRITE_TABLE=pages \
+        tests/test_diff.c src/z80_run.c
+    m33 diff-live1.m33 $both $live -DZ80_ALIGN4=1 -DZ80_PAGE_SHIFT=11 tests/test_diff.c src/z80_run.c
+    m33 diff-live2.m33 $both $live -DZ80_ALIGN4=2 -DZ80_PAGE_SHIFT=13 -DZ80_READ_TABLE=pages \
+        -DZ80_WRITE_TABLE=pages tests/test_diff.c src/z80_run.c
+    m33 diff-live-small.m33 $both $live -DZ80_SMALL=1 -DZ80_M1_WAIT=1 -DZ80_PAGE_SHIFT=11 tests/test_diff.c src/z80_run.c
     m33 rak-small.m33 tests/test_rak.c $hook $tables -DZ80_SMALL=1
     m33 sst-small.m33 tests/test_sst.c -DZ80_SMALL=1
     m33 diff-holes.m33 $both -DZ80_PAGE_TABLE=pages -DZ80_PAGE_SHIFT=11 -DZ80_PAGE_HOLES=1 \
@@ -91,7 +100,8 @@ if [ -f "$data/rak/z80full.tap" ]; then
     [ "$cores" = c ] || for t in z80full z80memptr z80ccf; do job "rak-small-$t" "$out/rak-small.m33" "$data/rak/$t.tap"; done
 else echo "SKIP: z80test"; fi
 case $cores in *m33*)
-    for s in 1 2 3 4 5 6 7 8 9 10 11 12; do for d in diff diff-all diff-holes diff-data diff-small diff-small1; do job "$d-$s" "$out/$d.m33" $s 1500; done; done ;;
+    for s in 1 2 3 4 5 6 7 8 9 10 11 12; do for d in diff diff-all diff-holes diff-data diff-small diff-small1 \
+        diff-align diff-align2 diff-live diff-live1 diff-live2 diff-live-small; do job "$d-$s" "$out/$d.m33" $s 1500; done; done ;;
 esac
 if [ -f "$data/zex/zexall.com" ]; then
     zex=c; [ "$full" = --full ] && zex=$cores

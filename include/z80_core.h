@@ -43,6 +43,9 @@ typedef struct z80 {
     uint8_t  q;             /* 1: the last instruction has written F */
     uint8_t  irq_once;      /* 1: accepting an interrupt clears irq */
     uint16_t irq;           /* Z80_IRQ_NONE, Z80_IRQ(bus) or Z80_IRQ_NMI */
+    int32_t  left;          /* with Z80_LIVE, inside the callbacks */
+    int32_t  hold;
+    int32_t  tail;          /* with Z80_ALIGN4 2 */
     void    *user;          /* the host's */
 } z80_t;
 
@@ -72,8 +75,19 @@ int z80_core_accept(z80_t *z, uint16_t request);
 /* ---- Provided by the host (other names: see z80_layout.h) -------------- */
 uint8_t Z80_READ(uint16_t addr);
 void    Z80_WRITE(uint16_t addr, uint8_t value);
+#if Z80_ALIGN4 == 2
+uint8_t Z80_IN(uint16_t port, int at);
+void    Z80_OUT(uint16_t port, uint8_t value, int at);
+#else
 uint8_t Z80_IN(uint16_t port);
 void    Z80_OUT(uint16_t port, uint8_t value);
+#endif
+#if Z80_LIVE
+uint8_t Z80_FETCH(uint16_t addr);
+uint8_t Z80_OPERAND(uint16_t addr);
+void    Z80_IFF(z80_t *z);
+int     Z80_ACCEPT(z80_t *z, uint16_t request);
+#endif
 #ifdef Z80_HOOK_OPCODE
 void    Z80_HOOK(z80_t *z);         /* pc is past the opcode */
 #endif

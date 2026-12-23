@@ -16,7 +16,9 @@
 #define Z80_RUN_NAME z80_core_run_c
 int z80_core_run_c(z80_t *z, int cycles);
 #else
+#ifndef Z80_RUN_NAME
 #define Z80_RUN_NAME z80_core_run
+#endif
 #endif
 #ifndef Z80_FAST            /* e.g. __attribute__((section(".time_critical"))) */
 #define Z80_FAST
@@ -51,6 +53,35 @@ int z80_core_run_c(z80_t *z, int cycles);
 #define CASEY(n) case (n): case (n)+8: case (n)+16: case (n)+24: \
                  case (n)+32: case (n)+40: case (n)+48: case (n)+56
 
+/* WAIT2: that of the second opcode of ED and CB, at once if the callbacks know the time */
+#if Z80_LIVE
+#define IFF_CHANGED(z) Z80_IFF(z)
+#define COUNT_WAIT2(z) ((z)->left -= Z80_M1_WAIT)
+#define WAIT2 0
+#else
+#define IFF_CHANGED(z) ((void)0)
+#define COUNT_WAIT2(z) ((void)0)
+#define WAIT2 Z80_M1_WAIT
+#endif
+#if Z80_ALIGN4              /* T-states, and those of aligned machine cycles where they are not rounded up */
+#define T(c, aligned) (aligned)
+#define ROUND(c) (((c) + 3) & ~3)
+#else
+#define T(c, aligned) (c)
+#define ROUND(c) (c)
+#endif
+#if Z80_ALIGN4 == 2         /* the CPC's own; a flag in the T-states for z80_t.tail; the time of a port's access */
+#define T2(c, cpc) (cpc)
+#define TAIL 0x10000
+#define IN_AT(p, at) Z80_IN(p, at)
+#define OUT_AT(p, v, at) Z80_OUT(p, v, at)
+#else
+#define T2(c, cpc) (c)
+#define TAIL 0
+#define IN_AT(p, at) Z80_IN(p)
+#define OUT_AT(p, v, at) Z80_OUT(p, v)
+#endif
+
 /* ---- Bus --------------------------------------------------------------- */
 
 #ifdef Z80_PAGE_TABLE
@@ -59,11 +90,26 @@ ALWAYS_INLINE uint8_t fetch(uint16_t a)
 {
     const uint8_t *const page = Z80_PAGE_TABLE[a >> Z80_PAGE_SHIFT];
 #if Z80_PAGE_HOLES
+#if Z80_LIVE
+    if (!page) return Z80_OPERAND(a);
+#else
     if (!page) return Z80_READ(a);
+#endif
 #endif
     return page[a & ((1u << Z80_PAGE_SHIFT) - 1)];
 }
 #define FETCH(a) fetch(a)
+#if Z80_LIVE
+ALWAYS_INLINE uint8_t fetch_m1(uint16_t a)
+{
+    const uint8_t *const page = Z80_PAGE_TABLE[a >> Z80_PAGE_SHIFT];
+#if Z80_PAGE_HOLES
+    if (!page) return Z80_FETCH(a);
+#endif
+    return page[a & ((1u << Z80_PAGE_SHIFT) - 1)];
+}
+#define FETCH_M1(a) fetch_m1(a)
+#endif
 #else
 #define FETCH(a) Z80_READ(a)
 #endif
@@ -289,18 +335,19 @@ static Z80_FAST int exec_cb(z80_t *z)
 {
     const uint8_t op = opcode(z);
 
+    COUNT_WAIT2(z);
     if ((op & 7) != 6) {
         uint8_t *r = reg8(z, op & 7);
         if ((op >> 6) == 1) bit_test(z, (op >> 3) & 7, *r, *r);
         else *r = cb_result(z, op, *r);
-        return 8 + Z80_M1_WAIT;
+        return 8 + WAIT2;
     }
     if ((op >> 6) == 1) {
         bit_test(z, (op >> 3) & 7, rd(rHL), z->wz.hi);
-        return 12 + Z80_M1_WAIT;
+        return 12 + WAIT2;
     }
     wr(rHL, cb_result(z, op, rd(rHL)));
-    return 15 + Z80_M1_WAIT;
+    return 15 + WAIT2;
 }
 
 /* DD CB d op: always on (IX+d), the result also goes to a register */
@@ -314,12 +361,12 @@ static Z80_FAST int exec_index_cb(z80_t *z, uint16_t index)
     rWZ = a;
     if ((op >> 6) == 1) {
         bit_test(z, (op >> 3) & 7, v, (uint8_t)(a >> 8));
-        return 16;
+        return T(16, 20);
     }
     r = cb_result(z, op, v);
     wr(a, r);
     if ((op & 7) != 6) *reg8(z, op & 7) = r;
-    return 19;
+    return T(19, 24);
 }
 
 /* ---- ED ----------------------------------------------------------------- */
@@ -375,8 +422,8 @@ static Z80_FAST int exec_block(z80_t *z, uint8_t op)
         rBC--;
         n = (unsigned)(rA + v);
         set_f(z, (rF & (SF | ZF | CF)) | (n & XF) | ((n << 4) & YF) | (rBC ? PF : 0));
-        if (repeats && rBC) return 16 + repeat(z);
-        return 16;
+        if (repeats && rBC) return 16 + TAIL + repeat(z);
+        return T(16, 20) + TAIL;
     case 1: {                                       /* CPI CPD CPIR CPDR */
         uint8_t r, half;
         v = rd(rHL);
@@ -388,11 +435,11 @@ static Z80_FAST int exec_block(z80_t *z, uint8_t op)
         n = (unsigned)(r - (half >> 4));
         set_f(z, (rF & CF) | NF | half | (r & SF) | (r ? 0 : ZF)
                        | (n & XF) | ((n << 4) & YF) | (rBC ? PF : 0));
-        if (repeats && rBC && r) return 16 + repeat(z);
+        if (repeats && rBC && r) return 16 + TAIL + repeat(z);
         return 16;
     }
     case 2:                                         /* INI IND INIR INDR */
-        v = Z80_IN(rBC);
+        v = IN_AT(rBC, 20);
         rWZ = (uint16_t)(rBC + step);
         wr(rHL, v);
         rB--;
@@ -403,13 +450,13 @@ static Z80_FAST int exec_block(z80_t *z, uint8_t op)
         v = rd(rHL);
         rB--;
         rWZ = (uint16_t)(rBC + step);
-        Z80_OUT(rBC, v);
+        OUT_AT(rBC, v, 16);
         rHL = (uint16_t)(rHL + step);
         block_io_flags(z, v, z->hl.lo);
         break;
     }
-    if (repeats && rB) return 16 + repeat_io(z, v);
-    return 16;
+    if (repeats && rB) return ((op & 1) ? T2(T(16, 23), 16) : 16) + repeat_io(z, v);
+    return T(16, 20);
 }
 
 static Z80_FAST int exec_ed(z80_t *z)
@@ -421,61 +468,63 @@ static Z80_FAST int exec_ed(z80_t *z)
     uint8_t v;
     uint16_t a;
 
-    if ((op & 0xE4) == 0xA0) return exec_block(z, op) + Z80_M1_WAIT;
+    COUNT_WAIT2(z);
+    if ((op & 0xE4) == 0xA0) return exec_block(z, op) + WAIT2;
 #ifdef Z80_HOOK_OPCODE
     if (op == Z80_HOOK_OPCODE) {
         z->q = 0;
         Z80_HOOK(z);
-        return 8 + Z80_M1_WAIT;
+        return 8 + WAIT2;
     }
 #endif
-    if ((op >> 6) != 1) return 8 + Z80_M1_WAIT;     /* no operation */
+    if ((op >> 6) != 1) return 8 + WAIT2;     /* no operation */
 
     switch (op & 7) {
     case 0:                                         /* IN r,(C) */
         rWZ = (uint16_t)(rBC + 1);
-        v = Z80_IN(rBC);
+        v = IN_AT(rBC, 16);
         set_f(z, (rF & CF) | szp(v));
         if (y != 6) *reg8(z, y) = v;                /* y = 6: flags only */
-        return 12 + Z80_M1_WAIT;
+        return T2(12, 16) + WAIT2;
     case 1:                                         /* OUT (C),r */
         rWZ = (uint16_t)(rBC + 1);
-        Z80_OUT(rBC, y == 6 ? 0 : *reg8(z, y));
-        return 12 + Z80_M1_WAIT;
+        OUT_AT(rBC, y == 6 ? 0 : *reg8(z, y), 12);
+        return T2(12, 16) + WAIT2;
     case 2:                                         /* SBC/ADC HL,rr */
         adc_sbc16(z, pairs[y >> 1]->w, !(y & 1));
-        return 15 + Z80_M1_WAIT;
+        return 15 + WAIT2;
     case 3:                                         /* LD (nn),rr / LD rr,(nn) */
         a = imm16(z);
         rWZ = (uint16_t)(a + 1);
         if (y & 1) pairs[y >> 1]->w = read16(a);
         else write16(a, pairs[y >> 1]->w);
-        return 20 + Z80_M1_WAIT;
+        return T(20, 24) + WAIT2;
     case 4: {                                       /* NEG */
         const uint8_t b = rA;
         rA = 0;
         alu(z, 2, b);
-        return 8 + Z80_M1_WAIT;
+        return 8 + WAIT2;
     }
     case 5:                                         /* RETN, RETI */
         rPC = rWZ = pop(z);
         z->state = (uint8_t)((z->state & ~Z80_IFF1) | ((z->state & Z80_IFF2) ? Z80_IFF1 : 0));
-        return 14 + Z80_M1_WAIT;
+        IFF_CHANGED(z);
+        return 14 + WAIT2;
     case 6:
         z->im = modes[y];
-        return 8 + Z80_M1_WAIT;
+        return 8 + WAIT2;
     default:
         break;
     }
 
     switch (y) {
-    case 0: z->i = rA; return 9 + Z80_M1_WAIT;
-    case 1: z->r = rA; return 9 + Z80_M1_WAIT;
+    case 0: z->i = rA; return 9 + TAIL + WAIT2;
+    case 1: z->r = rA; return 9 + TAIL + WAIT2;
     case 2:
     case 3:
         rA = (y == 2) ? z->i : z->r;
         set_f(z, (rF & CF) | (szp(rA) & ~PF) | ((z->state & Z80_IFF2) ? PF : 0));
-        return 9 + Z80_M1_WAIT;
+        return 9 + TAIL + WAIT2;
     case 4:                                         /* RRD */
     case 5:                                         /* RLD */
         v = rd(rHL);
@@ -488,9 +537,9 @@ static Z80_FAST int exec_ed(z80_t *z)
             rA = (uint8_t)((rA & 0xF0) | (v >> 4));
         }
         set_f(z, (rF & CF) | szp(rA));
-        return 18 + Z80_M1_WAIT;
+        return 18 + WAIT2;
     default:
-        return 8 + Z80_M1_WAIT;
+        return 8 + WAIT2;
     }
 }
 
@@ -517,7 +566,7 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
     case 0x08: swap(&z->af, &z->af_alt); return 4;
     case 0x10:                                      /* DJNZ */
         v = imm8(z);
-        if (--rB == 0) return 8;
+        if (--rB == 0) return T2(8, 12);
         rPC = rWZ = (uint16_t)(rPC + (int8_t)v);
         return 13;
     case 0x18:
@@ -549,8 +598,8 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
         rA = rd(a);
         rWZ = (uint16_t)(a + 1);
         return 7;
-    case 0x22: a = imm16(z); write16(a, xy->w); rWZ = (uint16_t)(a + 1); return 16;
-    case 0x2A: a = imm16(z); xy->w = read16(a); rWZ = (uint16_t)(a + 1); return 16;
+    case 0x22: a = imm16(z); write16(a, xy->w); rWZ = (uint16_t)(a + 1); return T(16, 20);
+    case 0x2A: a = imm16(z); xy->w = read16(a); rWZ = (uint16_t)(a + 1); return T(16, 20);
     case 0x32:
         a = imm16(z);
         wr(a, rA);
@@ -558,14 +607,14 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
         return 13;
     case 0x3A: a = imm16(z); rA = rd(a); rWZ = (uint16_t)(a + 1); return 13;
 
-    case 0x03: rBC++; return 6;
-    case 0x13: rDE++; return 6;
-    case 0x23: xy->w++; return 6;
-    case 0x33: rSP++; return 6;
-    case 0x0B: rBC--; return 6;
-    case 0x1B: rDE--; return 6;
-    case 0x2B: xy->w--; return 6;
-    case 0x3B: rSP--; return 6;
+    case 0x03: rBC++; return 6 + TAIL;
+    case 0x13: rDE++; return 6 + TAIL;
+    case 0x23: xy->w++; return 6 + TAIL;
+    case 0x33: rSP++; return 6 + TAIL;
+    case 0x0B: rBC--; return 6 + TAIL;
+    case 0x1B: rDE--; return 6 + TAIL;
+    case 0x2B: xy->w--; return 6 + TAIL;
+    case 0x3B: rSP--; return 6 + TAIL;
 
 #define INC_DEC_LD(base, reg) \
     case (base) + 4: reg = inc8(z, reg); return 4; \
@@ -584,7 +633,7 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
     case 0x36:                                      /* d is before n */
         a = EA();
         wr(a, imm8(z));
-        return indexed ? 15 : 10;
+        return indexed ? T(15, 20) : 10;
 
     case 0x07:                                      /* RLCA */
         rA = (uint8_t)((rA << 1) | (rA >> 7));
@@ -670,9 +719,9 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
 
     /* ---- x = 3 ---- */
     CASEY(0xC0):                                    /* RET cc */
-        if (!condition(z, y)) return 5;
+        if (!condition(z, y)) return 5 + TAIL;
         rPC = rWZ = pop(z);
-        return 11;
+        return T(11, 16);
     CASEY(0xC2):                                    /* JP cc,nn */
         rWZ = imm16(z);
         if (condition(z, y)) rPC = rWZ;
@@ -686,16 +735,16 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
     CASEY(0xC7):                                    /* RST */
         push(z, rPC);
         rPC = rWZ = op & 0x38;
-        return 11;
+        return T(11, 16);
 
     case 0xC1: rBC = pop(z); return 10;
     case 0xD1: rDE = pop(z); return 10;
     case 0xE1: xy->w = pop(z); return 10;
     case 0xF1: z->af.w = pop(z); return 10;
-    case 0xC5: push(z, rBC); return 11;
-    case 0xD5: push(z, rDE); return 11;
-    case 0xE5: push(z, xy->w); return 11;
-    case 0xF5: push(z, z->af.w); return 11;
+    case 0xC5: push(z, rBC); return T(11, 16);
+    case 0xD5: push(z, rDE); return T(11, 16);
+    case 0xE5: push(z, xy->w); return T(11, 16);
+    case 0xF5: push(z, z->af.w); return T(11, 16);
 
     case 0xC3: rPC = rWZ = imm16(z); return 10;
     case 0xC9: rPC = rWZ = pop(z); return 10;
@@ -705,7 +754,7 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
         rPC = rWZ;
         return 17;
     case 0xE9: rPC = xy->w; return 4;
-    case 0xF9: rSP = xy->w; return 6;
+    case 0xF9: rSP = xy->w; return 6 + TAIL;
 
     case 0xD9:                                      /* EXX */
         swap(&z->bc, &z->bc_alt);
@@ -718,21 +767,21 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
         wr((uint16_t)(rSP + 1), xy->hi);
         wr(rSP, xy->lo);
         xy->w = rWZ = a;
-        return 19;
+        return T(19, 24) + TAIL;
 
     case 0xD3:                                      /* OUT (n),A */
         v = imm8(z);
-        Z80_OUT((uint16_t)((rA << 8) | v), rA);
+        OUT_AT((uint16_t)((rA << 8) | v), rA, 8);
         rWZ = (uint16_t)((rA << 8) | ((v + 1) & 0xFF));
         return 11;
     case 0xDB:                                      /* IN A,(n) */
         a = (uint16_t)((rA << 8) | imm8(z));
-        rA = Z80_IN(a);
+        rA = IN_AT(a, 12);
         rWZ = (uint16_t)(a + 1);
         return 11;
 
-    case 0xF3: z->state &= (uint8_t)~(Z80_IFF1 | Z80_IFF2); return 4;
-    case 0xFB: z->state |= Z80_IFF1 | Z80_IFF2 | Z80_SHIELD; return 4;
+    case 0xF3: z->state &= (uint8_t)~(Z80_IFF1 | Z80_IFF2); IFF_CHANGED(z); return 4;
+    case 0xFB: z->state |= Z80_IFF1 | Z80_IFF2 | Z80_SHIELD; IFF_CHANGED(z); return 4;
 
     case 0xCB: return indexed ? exec_index_cb(z, xy->w) : exec_cb(z);
     case 0xED: return exec_ed(z);
@@ -745,23 +794,57 @@ ALWAYS_INLINE int exec_op(z80_t *z, const uint8_t op, z80_pair *xy, const int in
 static Z80_FAST int exec_index(z80_t *z, uint8_t op, const int cycles)
 {
     int spent = 0;
+#if Z80_LIVE
+    int counted = 0;
+    (void)cycles;
+#endif
 
     z->q = 0;                       /* a prefix hides the last write of F */
     for (;;) {
         z80_pair *const xy = (op == 0xDD) ? &z->ix : &z->iy;
 
+#if Z80_LIVE
+        z->left -= spent - counted;     /* those of the prefixes before */
+        counted = spent;
+        bump_r(z, 1);
+        op = FETCH_M1(rPC);
+        rPC++;
+        z->left -= Z80_M1_WAIT;         /* the prefix's; the caller has that of the last opcode */
+#else
         op = opcode(z);
+#endif
         spent += 4;
-        if (op != 0xDD && op != 0xFD) return spent + Z80_M1_WAIT + exec_op(z, op, xy, 1);
+        if (op != 0xDD && op != 0xFD) {
+#if Z80_LIVE                    /* the assembly core has no time of the prefix in those without HL */
+            static const uint32_t with_hl[8] = { 0x02000200, 0x02707E7E, 0x70707070, 0x70BFDFEF, 0x70707070, 0x70707070, 0x20000800, 0x2200022A };
+            if (!((with_hl[op >> 5] >> (op & 31)) & 1)) {
+                z->left -= 4;
+                spent -= 4;
+            }
+            return spent - counted + ROUND(exec_op(z, op, xy, 1));
+#else
+            return spent + Z80_M1_WAIT + ROUND(exec_op(z, op, xy, 1));
+#endif
+        }
         /* Only the last prefix counts, the others are NOPs that hold off
          * interrupts. A chain may be endless: leave it when time is up. */
+#if Z80_LIVE
+        if (z->left - (spent - counted) <= 0) {
+#else
         if (spent >= cycles) {
+#endif
             rPC--;
             bump_r(z, -1);
             z->state |= Z80_SHIELD;
+#if Z80_LIVE
+            return spent - counted - Z80_M1_WAIT;
+#else
             return spent;
+#endif
         }
+#if !Z80_LIVE
         spent += Z80_M1_WAIT;
+#endif
     }
 }
 
@@ -774,7 +857,14 @@ Z80_FAST int Z80_RUN_NAME(z80_t *z, int cycles)
             z->state &= (uint8_t)~Z80_SHIELD;
         } else if (z->irq != Z80_IRQ_NONE) {
             const uint16_t request = z->irq;
+#if Z80_LIVE
+            z->left = cycles;
+            z->hold = 0;
+            const int spent = (request & Z80_IRQ_NMI) || (z->state & Z80_IFF1) ? Z80_ACCEPT(z, request) : 0;
+            cycles = z->left;
+#else
             const int spent = z80_core_accept(z, request);
+#endif
             if (spent) {
                 if (z->irq_once || (request & Z80_IRQ_NMI)) z->irq = Z80_IRQ_NONE;
                 cycles -= spent;
@@ -790,10 +880,27 @@ Z80_FAST int Z80_RUN_NAME(z80_t *z, int cycles)
         }
 
         z->q <<= 1;
+#if Z80_LIVE
+        z->left = cycles;
+        z->hold = 0;
+        bump_r(z, 1);
+        op = FETCH_M1(rPC);
+        rPC++;
+        {
+            const int spent = (op == 0xDD || op == 0xFD) ? exec_index(z, op, cycles) : ROUND(exec_op(z, op, &z->hl, 0));
+            cycles = z->left - (spent & ~TAIL) - Z80_M1_WAIT;     /* a callback may have changed it */
+            if (spent & TAIL) z->tail = cycles;
+        }
+        z->q &= 1;
+        continue;
+#endif
         op = opcode(z);
         cycles -= Z80_M1_WAIT;
-        if (op == 0xDD || op == 0xFD) cycles -= exec_index(z, op, cycles);
-        else                          cycles -= exec_op(z, op, &z->hl, 0);
+        {
+            const int spent = (op == 0xDD || op == 0xFD) ? exec_index(z, op, cycles) : ROUND(exec_op(z, op, &z->hl, 0));
+            cycles -= spent & ~TAIL;
+            if (spent & TAIL) z->tail = cycles;
+        }
         z->q &= 1;
     }
     return cycles;

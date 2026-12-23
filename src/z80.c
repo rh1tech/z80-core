@@ -26,6 +26,8 @@ CHECK(r, Z80_AT_R);             CHECK(im, Z80_AT_IM);
 CHECK(state, Z80_AT_STATE);     CHECK(q, Z80_AT_Q);
 CHECK(irq_once, Z80_AT_IRQ_ONCE);
 CHECK(irq, Z80_AT_IRQ);
+CHECK(left, Z80_AT_LEFT);       CHECK(hold, Z80_AT_HOLD);
+CHECK(tail, Z80_AT_TAIL);
 
 void z80_core_reset(z80_t *z)
 {
@@ -55,7 +57,7 @@ Z80_FAST int z80_core_accept(z80_t *z, uint16_t request)
     if (request & Z80_IRQ_NMI) {
         z->state &= Z80_IFF2;               /* kept for RETN */
         target = 0x66;
-        cycles = 11;
+        cycles = Z80_ALIGN4 ? 16 : 11;
     } else if ((request & Z80_IRQ_LINE) && (z->state & Z80_IFF1)) {
         const uint8_t bus = (uint8_t)request;
 
@@ -65,10 +67,10 @@ Z80_FAST int z80_core_accept(z80_t *z, uint16_t request)
             target = rd(entry);
             entry++;
             target |= (uint16_t)(rd(entry) << 8);
-            cycles = 19;
+            cycles = Z80_ALIGN4 ? 24 : 19;
         } else {
             target = fixed_target(z, bus);
-            cycles = 13;
+            cycles = Z80_ALIGN4 ? 16 : 13;
         }
     } else {
         return 0;

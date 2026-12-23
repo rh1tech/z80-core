@@ -77,6 +77,9 @@ header named by `Z80_CONFIG_H`.
 | `Z80_PAGE_HOLES` | 1: pointers in the table may be `NULL`, for pages to be read with `z80_read()` |
 | `Z80_READ_TABLE`, `Z80_WRITE_TABLE` | the same for data, also with pages of `Z80_PAGE_SHIFT`; `NULL` calls `z80_read()` or `z80_write()`. All three can be one array |
 | `Z80_M1_WAIT` | T-states added to every opcode fetch: 1 on the MSX, 0 by default |
+| `Z80_LIVE` | 1: the callbacks know the time, in `cpu.left + cpu.hold`, and can end the run or add waits; the host is told of opcode fetches, `EI`/`DI`/`RETN` and interrupts. Needs `Z80_PAGE_TABLE`; see `include/z80_layout.h` |
+| `Z80_ALIGN4` | 1: every machine cycle starts at a multiple of 4 T-states, as on the Vector-06C; 2: as on the Amstrad CPC, whose ports also get the time of the access |
+| `Z80_RUN_NAME` | another name for `z80_core_run()`: to have the core twice in a program, built with different options |
 | `Z80_SMALL` | 1: the smaller assembly core, some 5 to 10% slower |
 | `Z80_HOOK_OPCODE` | `ED` followed by this byte calls `z80_hook(z80_t *)`, where the registers may be read and changed: for ROM routines replaced by the host's |
 | `Z80_ASM_SECTION` | the section of the assembly, `.time_critical.z80_core` by default: SRAM with the Pico SDK |
@@ -96,7 +99,8 @@ uint8_t *pages[8] = { ram, ram };
 ## Not emulated
 
 - when in an instruction a bus access falls: a callback sees the accesses in
-  the right order, but not the time;
+  the right order, and with `Z80_LIVE` the time the instruction began, but not
+  that of the access (`Z80_ALIGN4` 2 gives it for the ports);
 - in interrupt mode 0, anything on the bus but the `RST` opcodes (it is taken
   as `RST 38h`);
 - the NMOS fault that `LD A,I` and `LD A,R` lose P/V when an interrupt comes
@@ -118,7 +122,7 @@ test sets of others are not in this repository; put them in `DATA`:
 
 Of its own the repository has a test of interrupts, `HALT` and the budget, and
 one that runs both cores in lockstep on random programs, interrupts included,
-and compares every register, bus access and T-state.
+and compares every register, bus access and T-state, for all the options above.
 
 Both cores pass all of them. In 11 of the FUSE cases a part of the comparison is
 left out, because the file is older than what is known of the CPU today or

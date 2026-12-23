@@ -8,7 +8,8 @@
  * the contents of all bus accesses and the T-states must be the same.
  * Interrupts are requested between slices and from inside the callbacks.
  * With a page table, writes now and then map other memory into it, and with
- * Z80_PAGE_HOLES some pages are not there.
+ * Z80_PAGE_HOLES some pages are not there. With Z80_LIVE and Z80_ALIGN4 the
+ * times inside the callbacks are compared as well.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,9 +44,44 @@ static void note(uint32_t v)
     if (++accesses == irq_at) cpu->irq = irq_value;
 }
 
-uint8_t z80_read(uint16_t a) { note(a | 0x10000u); return m[a]; }
+/* with Z80_LIVE every callback notes the time, and now and then changes it */
+#if Z80_LIVE
+static void live(void)
+{
+    note((uint32_t)(cpu->left + cpu->hold) ^ 0x50000u);
+    switch (trace >> 26) {
+    case 0: cpu->left = cpu->hold = 0; break;           /* the end */
+    case 1: cpu->left -= 4; break;                      /* a wait */
+    case 2: cpu->left -= 40; break;
+    }
+}
+uint8_t z80_fetch(uint16_t a) { live(); note(a | 0x60000u); return m[a]; }
+uint8_t z80_operand(uint16_t a) { live(); note(a | 0x70000u); return m[a]; }
+void z80_iff(z80_t *z) { live(); note((z->state & (Z80_IFF1 | Z80_IFF2)) | 0x80000u); }
+int accept_here(z80_t *z, uint16_t request)
+{
+    live();
+    note(request | 0x90000u);
+#if Z80_ALIGN4 == 2
+    note(cpu->tail == cpu->left);
+#endif
+    return z80_core_accept(z, request);
+}
+#else
+#define live() ((void)0)
+#endif
+#if Z80_ALIGN4 == 2
+#define AT , int at
+#define NOTE_AT() note((uint32_t)at | 0xA0000u)
+#else
+#define AT
+#define NOTE_AT() ((void)0)
+#endif
+
+uint8_t z80_read(uint16_t a) { live(); note(a | 0x10000u); return m[a]; }
 void z80_write(uint16_t a, uint8_t v)
 {
+    live();
     note(a | ((uint32_t)v << 20));
     m[a] = v;
 #ifdef Z80_PAGE_TABLE
@@ -56,8 +92,8 @@ void z80_write(uint16_t a, uint8_t v)
     }
 #endif
 }
-uint8_t z80_in(uint16_t p) { note(p | 0x20000u); return (uint8_t)(trace >> 7); }
-void z80_out(uint16_t p, uint8_t v) { note(p | 0x30000u | ((uint32_t)v << 20)); }
+uint8_t z80_in(uint16_t p AT) { live(); NOTE_AT(); note(p | 0x20000u); return (uint8_t)(trace >> 7); }
+void z80_out(uint16_t p, uint8_t v AT) { live(); NOTE_AT(); note(p | 0x30000u | ((uint32_t)v << 20)); }
 #ifdef Z80_HOOK_OPCODE
 void z80_hook(z80_t *z)
 {
@@ -107,6 +143,7 @@ int main(int argc, char **argv)
         start.q = (uint8_t)(rnd() & 1);
         start.i = (uint8_t)rnd(); start.r = (uint8_t)rnd(); start.im = (uint8_t)(rnd() % 3);
         start.state = (uint8_t)(rnd() & (Z80_IFF1 | Z80_IFF2 | Z80_SHIELD));
+        start.tail = INT32_MIN;
         start.irq_once = (uint8_t)(rnd() & 1);
         z[0] = z[1] = start;
 
@@ -141,6 +178,11 @@ int main(int argc, char **argv)
                 irq_value = request;
                 if (at < 60) cpu->irq = request;
                 left[i] = i ? z80_core_run_asm(cpu, cycles) : z80_core_run_c(cpu, cycles);
+#if Z80_ALIGN4 == 2
+                note(cpu->tail == left[i]);
+#endif
+                cpu->left = cpu->hold = 0;
+                cpu->tail = INT32_MIN;
                 traces[i] = trace;
                 counts[i] = accesses;
             }

@@ -34,6 +34,9 @@
 #define Z80_AT_Q         30
 #define Z80_AT_IRQ_ONCE  31
 #define Z80_AT_IRQ       32
+#define Z80_AT_LEFT      36
+#define Z80_AT_HOLD      40
+#define Z80_AT_TAIL      44
 
 /* Flags (F register) */
 #define Z80_CF  0x01
@@ -73,6 +76,50 @@
 /* 1: a smaller assembly core, a little slower. */
 #ifndef Z80_SMALL
 #define Z80_SMALL 0
+#endif
+
+/*
+ * Z80_LIVE 1: the callbacks know the time and can end the run. In them
+ * z80_t.left + z80_t.hold are the T-states that were left at the start of the
+ * instruction. A callback may take T-states from left (a wait), but not add any;
+ * with 0 in both the run ends after this instruction (what the callback took away
+ * is the host's to count). Also:
+ * in pages that the table does not have, Z80_FETCH is called instead of Z80_READ
+ * for the opcodes, and Z80_OPERAND for what follows them, the second opcode of ED
+ * and CB included; Z80_IFF(z) after EI, DI and RETN; and Z80_ACCEPT instead of
+ * z80_core_accept(), which it can call.
+ */
+#ifndef Z80_LIVE
+#define Z80_LIVE 0
+#endif
+#if Z80_LIVE && !defined(Z80_PAGE_TABLE)
+#error "Z80_LIVE needs Z80_PAGE_TABLE"
+#endif
+#ifndef Z80_FETCH
+#define Z80_FETCH  z80_fetch
+#endif
+#ifndef Z80_OPERAND
+#define Z80_OPERAND z80_operand
+#endif
+#ifndef Z80_IFF
+#define Z80_IFF    z80_iff
+#endif
+#ifndef Z80_ACCEPT
+#define Z80_ACCEPT z80_core_accept
+#endif
+
+/*
+ * Z80_ALIGN4
+ * 1: every machine cycle starts at a multiple of 4 T-states, as on the Vector-06C.
+ * 2: as on the Amstrad CPC. OTIR and OTDR repeat in 24. Z80_IN has a second argument
+ * and Z80_OUT a third: the T-states from the instruction's start to the access.
+ * z80_t.tail is what was left after the last instruction whose end an interrupt's
+ * acknowledge overlaps, 4 T-states less for it: for Z80_ACCEPT to compare with left.
+ * The host sets it before z80_core_run(): to the same budget if it was equal to what
+ * the last run left, or else to INT_MIN.
+ */
+#ifndef Z80_ALIGN4
+#define Z80_ALIGN4 0
 #endif
 
 /* Names of the host's bus functions. */
